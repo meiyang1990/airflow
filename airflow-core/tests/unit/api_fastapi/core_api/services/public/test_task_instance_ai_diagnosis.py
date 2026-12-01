@@ -17,18 +17,118 @@
 # under the License.
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
+from sqlalchemy.orm import Session
 
+from airflow.api_fastapi.core_api.services.public import task_instance_ai_diagnosis as diagnosis_service
 from airflow.api_fastapi.core_api.services.public.task_instance_ai_diagnosis import (
     AI_DIAGNOSIS_SYSTEM_PROMPT,
     AIDiagnosisLLMProxyError,
     _call_llm_proxy,
     _parse_model_content,
+    _read_audit_log_lines,
+    diagnose_task_instance,
     extract_diagnosis_log_excerpt,
 )
+from airflow.models.log import Log
+from airflow.models.taskinstance import TaskInstance
+from airflow.utils import timezone
+from airflow.utils.state import TaskInstanceState
 
 from tests_common.test_utils.config import conf_vars
+
+
+@pytest.mark.db_test
+@pytest.mark.parametrize("map_index", [-1, 0, 3])
+def test_read_audit_log_lines_scopes_events_to_task_attempt(session, map_index):
+    identity = {
+        "dag_id": "audit_diagnosis",
+        "run_id": "run",
+        "task_id": "task",
+        "map_index": map_index,
+        "try_number": 2,
+    }
+    timestamp = timezone.datetime(2026, 1, 1)
+    for event, overrides in [
+        ("failed", {}),
+        ("manual_action", {"try_number": None}),
+        ("other_dag", {"dag_id": "other"}),
+        ("other_run", {"run_id": "other"}),
+        ("other_task", {"task_id": "other"}),
+        ("other_map", {"map_index": map_index + 1}),
+        ("other_attempt", {"try_number": 1}),
+    ]:
+        entry = Log(event=event, owner="operator", extra="操作详情", **(identity | overrides))
+        entry.dttm = timestamp
+        session.add(entry)
+    session.flush()
+
+    entries = [json.loads(line) for line in _read_audit_log_lines(**identity, session=session)]
+
+    assert [entry["event"] for entry in entries] == ["failed", "manual_action"]
+    assert entries[0]["owner"] == "operator"
+    assert entries[0]["extra"] == "操作详情"
+    assert entries[0]["try_number"] == 2
+    assert entries[0]["dttm"] == timestamp.isoformat()
+    assert entries[1]["try_number"] is None
+
+
+@pytest.mark.db_test
+def test_read_audit_log_lines_keeps_recent_events_in_chronological_order(session, monkeypatch):
+    monkeypatch.setattr(diagnosis_service, "MAX_AUDIT_LOG_ENTRIES", 2)
+    identity = {
+        "dag_id": "audit_diagnosis_limit",
+        "run_id": "run",
+        "task_id": "task",
+        "map_index": -1,
+        "try_number": 1,
+    }
+    for event, day in [("latest", 3), ("oldest", 1), ("middle", 2)]:
+        entry = Log(event=event, **identity)
+        entry.dttm = timezone.datetime(2026, 1, day)
+        session.add(entry)
+    session.flush()
+
+    entries = [json.loads(line) for line in _read_audit_log_lines(**identity, session=session)]
+
+    assert [entry["event"] for entry in entries] == ["middle", "latest"]
+
+
+@pytest.mark.parametrize("audit_lines", [[], ['{"event": "failed", "extra": "worker terminated"}']])
+def test_diagnose_task_instance_sends_audit_logs_to_model(mocker, audit_lines):
+    identity = {"dag_id": "dag", "run_id": "run", "task_id": "task", "map_index": -1, "try_number": 2}
+    session = mocker.Mock(spec=Session)
+    ti = mocker.Mock(spec=TaskInstance, state=TaskInstanceState.FAILED)
+    mocker.patch.object(diagnosis_service, "is_ai_diagnosis_enabled", return_value=True)
+    mocker.patch.object(diagnosis_service, "get_task_instance_ai_diagnosis", return_value=None)
+    mocker.patch.object(diagnosis_service, "_get_task_instance_attempt", return_value=ti)
+    mocker.patch.object(diagnosis_service, "_attach_task_to_ti", autospec=True)
+    mocker.patch.object(diagnosis_service, "_read_log_lines", return_value=["task failed"])
+    audit_reader = mocker.patch.object(
+        diagnosis_service, "_read_audit_log_lines", autospec=True, return_value=audit_lines
+    )
+    proxy = mocker.patch.object(
+        diagnosis_service,
+        "_call_llm_proxy",
+        autospec=True,
+        return_value={"content": '{"summary": "failed", "items": []}'},
+    )
+
+    _, cached = diagnose_task_instance(**identity, dag_bag=None, session=session)
+
+    assert not cached
+    audit_reader.assert_called_once_with(**identity, session=session)
+    prompt = proxy.call_args.kwargs["messages"][1]["content"]
+    assert "task failed" in prompt
+    assert "任务审计日志" in prompt
+    assert "Airflow 元数据库 log 表" in prompt
+    if audit_lines:
+        assert audit_lines[0] in prompt
+    else:
+        assert "无匹配的审计日志" in prompt
 
 
 def test_ai_diagnosis_system_prompt_allows_iceberg_schema_lookup_with_mcp_server():
