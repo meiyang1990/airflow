@@ -24,6 +24,9 @@ import { toaster } from "src/components/ui";
  * Type guard to check if an error has a status property
  */
 type ErrorWithStatus = {
+  body?: {
+    detail?: unknown;
+  };
   message?: string;
   response?: {
     status?: number;
@@ -53,6 +56,10 @@ const getErrorMessage = (error: unknown): string => {
   }
 
   const errorObj = error as ErrorWithStatus;
+
+  if (typeof errorObj.body?.detail === "string") {
+    return errorObj.body.detail;
+  }
 
   return errorObj.message ?? "An error occurred";
 };

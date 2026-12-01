@@ -473,6 +473,8 @@ def update_dag_parsing_results_in_db(
     for attempt in run_with_db_retries(logger=log):
         with attempt:
             serialize_errors = []
+            conflicting_files = set()
+            successful_dag_ids = set()
             log.debug(
                 "Running dagbag.bulk_write_to_db with retries. Try %d of %d",
                 attempt.retry_state.attempt_number,
@@ -482,6 +484,34 @@ def update_dag_parsing_results_in_db(
             try:
                 lifecycle = DagLifecycle.lock((dag.dag_id for dag in dags), session=session)
                 active_dags = [dag for dag in dags if lifecycle[dag.dag_id].deleted_at is None]
+                # Read ownership only after acquiring the stable ID locks, including
+                # for IDs that have never been registered. A locking read also sees
+                # the winning transaction under MySQL's REPEATABLE READ isolation.
+                owners = {
+                    dag_id: (name, path)
+                    for dag_id, name, path in session.execute(
+                        select(DagModel.dag_id, DagModel.bundle_name, DagModel.relative_fileloc)
+                        .where(DagModel.dag_id.in_([dag.dag_id for dag in active_dags]))
+                        .with_for_update()
+                    )
+                }
+                accepted_dags = []
+                for dag in active_dags:
+                    incoming = (bundle_name, dag.relative_fileloc)
+                    owner = owners.setdefault(dag.dag_id, incoming)
+                    if owner != incoming:
+                        conflicting_files.add(incoming)
+                        serialize_errors.append(
+                            (
+                                incoming,
+                                f"DAG_ID_CONFLICT: DAG ID {dag.dag_id!r} is already registered by "
+                                f"{owner[0]}:{owner[1]}; refusing registration from "
+                                f"{bundle_name}:{dag.relative_fileloc}. Choose an unused DAG ID.",
+                            )
+                        )
+                    else:
+                        accepted_dags.append(dag)
+                active_dags = accepted_dags
                 SerializedDAG.bulk_write_to_db(
                     bundle_name, bundle_version, active_dags, parse_duration, session=session
                 )
@@ -494,21 +524,28 @@ def update_dag_parsing_results_in_db(
                 )
                 # Write Serialized DAGs to DB, capturing errors
                 for dag in active_dags:
-                    serialize_errors.extend(
-                        _serialize_dag_capturing_errors(
-                            dag=dag,
-                            bundle_name=bundle_name,
-                            bundle_version=bundle_version,
-                            session=session,
-                            _prefetched=prefetched_metadata.get(dag.dag_id),
-                        )
+                    errors = _serialize_dag_capturing_errors(
+                        dag=dag,
+                        bundle_name=bundle_name,
+                        bundle_version=bundle_version,
+                        session=session,
+                        _prefetched=prefetched_metadata.get(dag.dag_id),
                     )
+                    serialize_errors.extend(errors)
+                    if not errors:
+                        successful_dag_ids.add(dag.dag_id)
             except OperationalError:
                 session.rollback()
                 raise
             # Only now we are "complete" do we update import_errors - don't want to record errors from
             # previous failed attempts
-            import_errors.update(serialize_errors)
+            # Several DAGs in one file can fail independently. Preserve both
+            # parser errors and every registration/serialization failure.
+            for key, error in serialize_errors:
+                if previous := import_errors.get(key):
+                    import_errors[key] = f"{previous}\n\n{error}"
+                else:
+                    import_errors[key] = error
     # Record import errors into the ORM - we don't retry on this one as it's not as critical that it works
     try:
         _update_import_errors(
@@ -517,6 +554,18 @@ def update_dag_parsing_results_in_db(
             import_errors=import_errors,
             session=session,
         )
+        if conflicting_files and successful_dag_ids:
+            # Import errors normally stale the entire file. A rejected sibling
+            # must not disable DAGs that were successfully written from it.
+            session.execute(
+                update(DagModel)
+                .where(
+                    DagModel.dag_id.in_(successful_dag_ids),
+                    tuple_(DagModel.bundle_name, DagModel.relative_fileloc).in_(conflicting_files),
+                )
+                .values(is_stale=False, has_import_errors=False)
+                .execution_options(synchronize_session="fetch")
+            )
     except Exception:
         log.exception("Error logging import errors!")
 

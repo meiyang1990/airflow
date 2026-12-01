@@ -414,6 +414,8 @@ class DAG:
     :param allowed_run_types: An optional list or single DagRunType specifying which run types are
         permitted for this dag. When set, the scheduler and API will only allow runs of the specified types.
     :param dag_display_name: The display name of the Dag which appears on the UI.
+    :param dag_id_config_prefix: Prefix a DAG factory applies to configuration DAG IDs.
+        Set an empty string for an identity mapping. None leaves the mapping undeclared.
     """
 
     __serialized_fields: ClassVar[frozenset[str]]
@@ -536,6 +538,9 @@ class DAG:
 
     fileloc: str = attrs.field(init=False, factory=_default_fileloc)
     relative_fileloc: str | None = attrs.field(init=False, default=None)
+    # DAG factories can record how configuration IDs map to registered IDs.
+    # None means the DAG does not declare a configuration ID mapping.
+    dag_id_config_prefix: str | None = attrs.field(default=None)
     partial: bool = attrs.field(init=False, default=False)
 
     edge_info: dict[str, dict[str, EdgeInfoType]] = attrs.field(init=False, factory=dict)
@@ -1568,6 +1573,7 @@ if TYPE_CHECKING:
         allowed_run_types: DagRunType | Collection[DagRunType] | None = None,
         dag_display_name: str | None = None,
         disable_bundle_versioning: bool = False,
+        dag_id_config_prefix: str | None = None,
     ) -> Callable[[Callable], Callable[..., DAG]]:
         """
         Python dag decorator which wraps a function into an Airflow Dag.

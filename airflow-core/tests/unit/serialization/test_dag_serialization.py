@@ -615,6 +615,15 @@ class TestStringifiedDAGs:
         )
         assert actual == expected
 
+    @pytest.mark.parametrize("prefix", [None, "", "main_", "test_", "dev_"])
+    def test_configuration_id_mapping_survives_serialization(self, prefix):
+        dag = DAG(dag_id="source", dag_id_config_prefix=prefix)
+        serialized = DagSerialization.to_dict(dag)
+        DagSerialization.validate_schema(serialized)
+
+        assert serialized["dag"].get("dag_id_config_prefix") == prefix
+        assert DagSerialization.from_dict(serialized).dag_id_config_prefix == prefix
+
     @pytest.mark.db_test
     def test_dag_serialization_preserves_empty_access_roles(self):
         """Verify that an explicitly empty access_control dict is preserved."""

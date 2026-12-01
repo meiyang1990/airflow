@@ -103,6 +103,7 @@ class SerializedDAG:
     default_args: dict[str, Any] = attrs.field(factory=dict)
     allowed_run_types: list[str] | None = None
     description: str | None = None
+    dag_id_config_prefix: str | None = None
     disable_bundle_versioning: bool = False
     doc_md: str | None = None
     edge_info: dict[str, dict[str, EdgeInfoType]] = attrs.field(factory=dict)
@@ -147,6 +148,7 @@ class SerializedDAG:
                 "catchup",
                 "dag_display_name",
                 "dag_id",
+                "dag_id_config_prefix",
                 "dagrun_timeout",
                 "deadline",
                 "default_args",

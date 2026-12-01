@@ -16,20 +16,28 @@
 # under the License.
 from __future__ import annotations
 
+import json
 from unittest.mock import patch
 
 import pytest
 from sqlalchemy import delete, select
 
-from airflow.models import DagRun
+from airflow.dag_processing.collection import update_dag_parsing_results_in_db
+from airflow.models import DagModel, DagRun
 from airflow.models.dag_trigger_config import DagTriggerConfig
+from airflow.models.errors import ParseImportError
+from airflow.models.serialized_dag import SerializedDagModel
 from airflow.providers.standard.operators.empty import EmptyOperator
+from airflow.sdk import DAG
+from airflow.serialization.serialized_objects import LazyDeserializedDAG
 
 from tests_common.test_utils.api_fastapi import _check_last_log
 from tests_common.test_utils.db import (
     clear_db_dag_bundles,
     clear_db_dags,
+    clear_db_import_errors,
     clear_db_logs,
+    clear_db_runs,
     clear_db_serialized_dags,
 )
 
@@ -44,14 +52,22 @@ class TestDagTriggerConfig:
     def setup(self, dag_maker, session):
         session.execute(delete(DagTriggerConfig))
         session.commit()
+        clear_db_runs()
+        clear_db_import_errors()
         clear_db_dags()
         clear_db_dag_bundles()
         clear_db_serialized_dags()
         clear_db_logs()
 
-        with dag_maker(DAG_ID, schedule=None):
+        with dag_maker(DAG_ID, schedule=None, dag_id_config_prefix=""):
             EmptyOperator(task_id="task")
         dag_maker.sync_dagbag_to_db()
+        yield
+        session.rollback()
+        clear_db_runs()
+        clear_db_import_errors()
+        clear_db_serialized_dags()
+        clear_db_dags()
 
     def test_save_get_and_replace_configuration_without_dag_run(self, test_client, session):
         conf = {"json_conf": {"environment": "staging"}, "batch_size": 100}
@@ -85,6 +101,197 @@ class TestDagTriggerConfig:
 
         assert get_response.json()["conf"] == {"json_conf": {}}
         assert get_response.headers["cache-control"] == "no-store"
+
+    @pytest.mark.parametrize("existing", [False, True])
+    @pytest.mark.parametrize("as_string", [False, True])
+    def test_conflicting_id_returns_details_without_saving(self, test_client, session, existing, as_string):
+        source = session.get(DagModel, DAG_ID)
+        session.add(
+            DagModel(
+                dag_id="occupied",
+                bundle_name=source.bundle_name,
+                relative_fileloc="other.py",
+                fileloc="/dags/other.py",
+            )
+        )
+        session.commit()
+        original = {"json_conf": {"keep": True}}
+        if existing:
+            assert test_client.put(URL, json={"conf": original}).status_code == 200
+        json_conf = {"dag": {"dag_id": "occupied"}}
+        response = test_client.put(
+            URL, json={"conf": {"json_conf": json.dumps(json_conf) if as_string else json_conf}}
+        )
+
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert "DAG_ID_CONFLICT" in detail
+        assert "occupied" in detail
+        assert f"{source.bundle_name}:other.py" in detail
+        assert f"{source.bundle_name}:{source.relative_fileloc}" in detail
+        session.expire_all()
+        saved = session.get(DagTriggerConfig, DAG_ID)
+        assert (saved.conf if saved else None) == (original if existing else None)
+        assert not session.scalars(select(DagRun).where(DagRun.dag_id == DAG_ID)).all()
+
+    @pytest.mark.parametrize("target_id", [DAG_ID, "unused_id", "same_file_alias"])
+    def test_current_free_or_same_file_id_can_be_saved(self, test_client, session, target_id):
+        source = session.get(DagModel, DAG_ID)
+        session.add(
+            DagModel(
+                dag_id="same_file_alias",
+                bundle_name=source.bundle_name,
+                relative_fileloc=source.relative_fileloc,
+                fileloc=source.fileloc,
+            )
+        )
+        session.commit()
+        conf = {"json_conf": {"dag": {"dag_id": target_id}}}
+        response = test_client.put(URL, json={"conf": conf})
+
+        assert response.status_code == 200
+        assert response.json()["conf"] == conf
+
+    @pytest.mark.parametrize("prefix", ["main_", "test_", "dev_", ""])
+    @pytest.mark.parametrize("occupied", [False, True])
+    @pytest.mark.parametrize("raw_id", [" occupied ", "main_occupied", 123])
+    def test_conflict_check_uses_parsed_id_mapping(
+        self, dag_maker, test_client, session, prefix, occupied, raw_id
+    ):
+        # A nonstandard bundle name prevents inferring policy from the name.
+        # An unprefixed DAG whose raw ID starts with main_ must remain unprefixed.
+        source_id = f"{prefix}source" if prefix else "main_source"
+        with dag_maker(
+            source_id,
+            bundle_name="custom_bundle",
+            relative_fileloc="source.py",
+            dag_id_config_prefix=prefix,
+            session=session,
+        ):
+            EmptyOperator(task_id="task")
+        target_id = f"{prefix}{str(raw_id).strip()}"
+        if occupied:
+            session.add(DagModel(dag_id=target_id, bundle_name="custom_bundle", relative_fileloc="other.py"))
+            session.commit()
+        snapshot = session.scalar(SerializedDagModel.latest_item_select_object(source_id))
+        assert snapshot.data["dag"]["dag_id_config_prefix"] == prefix
+        conf = {"json_conf": {"dag": {"dag_id": raw_id}}}
+
+        response = test_client.put(f"/dags/{source_id}/trigger-config", json={"conf": conf})
+
+        assert response.status_code == (409 if occupied else 200)
+        session.expire_all()
+        saved = session.get(DagTriggerConfig, source_id)
+        if occupied:
+            assert f"DAG ID {target_id!r}" in response.json()["detail"]
+            assert saved is None
+        else:
+            assert saved.conf == conf
+
+        # The current registered ID must also resolve through the same mapping.
+        current_raw_id = "source" if prefix else "main_source"
+        same_id = test_client.put(
+            f"/dags/{source_id}/trigger-config",
+            json={"conf": {"json_conf": {"dag": {"dag_id": current_raw_id}}}},
+        )
+        assert same_id.status_code == 200
+
+    @pytest.mark.parametrize(
+        "invalid",
+        [
+            "missing_snapshot",
+            "missing_mapping",
+            "invalid_mapping",
+            "wrong_dag",
+            "empty_snapshot",
+            "invalid_dag_shape",
+            "invalid_compressed_snapshot",
+        ],
+    )
+    def test_unknown_id_mapping_fails_without_replacing_config(self, test_client, session, invalid):
+        original = {"json_conf": {"keep": True}}
+        assert test_client.put(URL, json={"conf": original}).status_code == 200
+        snapshot = session.scalar(SerializedDagModel.latest_item_select_object(DAG_ID))
+        if invalid == "missing_snapshot":
+            session.delete(snapshot)
+        elif invalid in {"empty_snapshot", "invalid_compressed_snapshot"}:
+            snapshot._data = None
+            snapshot._data_compressed = (
+                b"invalid compressed data" if invalid == "invalid_compressed_snapshot" else None
+            )
+        else:
+            data = dict(snapshot.data)
+            data["dag"] = dict(data["dag"])
+            if invalid == "wrong_dag":
+                data["dag"]["dag_id"] = "another_dag"
+            elif invalid == "missing_mapping":
+                data["dag"].pop("dag_id_config_prefix", None)
+            elif invalid == "invalid_dag_shape":
+                data["dag"] = None
+            else:
+                data["dag"]["dag_id_config_prefix"] = 123
+            snapshot._data = data
+            snapshot._data_compressed = None
+        session.commit()
+
+        response = test_client.put(URL, json={"conf": {"json_conf": {"dag": {"dag_id": "unused_id"}}}})
+
+        assert response.status_code == 409
+        assert "DAG_ID_RESOLUTION_FAILED" in response.json()["detail"]
+        session.expire_all()
+        assert session.get(DagTriggerConfig, DAG_ID).conf == original
+
+    @pytest.mark.parametrize(
+        "conf",
+        [
+            {"json_conf": {"json_conf": {"dag": {"dag_id": "occupied"}}}},
+            {"json_conf": json.dumps({"json_conf": json.dumps({"dag": {"dag_id": "occupied"}})})},
+            {"json_conf": {"dag": {"dag_id": "unused"}}, "dag": {"dag_id": "occupied"}},
+            {"json_conf": {"json_conf": {"dag": {"dag_id": "unused"}}, "dag": {"dag_id": "occupied"}}},
+        ],
+    )
+    def test_nested_or_sibling_id_override_cannot_bypass_conflict_check(self, test_client, session, conf):
+        source = session.get(DagModel, DAG_ID)
+        session.add(DagModel(dag_id="occupied", bundle_name=source.bundle_name, relative_fileloc="other.py"))
+        session.commit()
+
+        response = test_client.put(URL, json={"conf": conf})
+
+        assert response.status_code == 409
+        assert "DAG_ID_CONFLICT" in response.json()["detail"]
+        session.expire_all()
+        assert session.get(DagTriggerConfig, DAG_ID) is None
+
+    def test_healthy_sibling_remains_triggerable_while_conflict_is_reported(self, test_client, session):
+        source = session.get(DagModel, DAG_ID)
+        conflict = DAG(DAG_ID, schedule=None)
+        healthy = DAG("healthy_sibling", schedule=None, dag_id_config_prefix="")
+        EmptyOperator(task_id="task", dag=healthy)
+        for dag in (conflict, healthy):
+            dag.fileloc = __file__
+            dag.relative_fileloc = "later.py"
+        errors = {}
+        update_dag_parsing_results_in_db(
+            source.bundle_name,
+            None,
+            [LazyDeserializedDAG.from_dag(dag) for dag in (conflict, healthy)],
+            errors,
+            None,
+            set(),
+            session,
+        )
+        session.commit()
+
+        response = test_client.post(
+            "/dags/healthy_sibling/dagRuns", json={"dag_run_id": "manual__healthy", "logical_date": None}
+        )
+
+        assert response.status_code == 200
+        assert (
+            session.scalar(select(ParseImportError).where(ParseImportError.filename == "later.py"))
+            is not None
+        )
+        assert "DAG_ID_CONFLICT" in next(iter(errors.values()))
 
     def test_save_logs_json_conf_received_from_the_client(self, test_client):
         json_conf = {"dag": {"tags": ["staged_pipeline"]}}

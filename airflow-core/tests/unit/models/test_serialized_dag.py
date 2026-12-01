@@ -34,6 +34,7 @@ from airflow.models.dag import DagModel
 from airflow.models.dag_version import DagVersion
 from airflow.models.deadline_alert import DeadlineAlert as DAM
 from airflow.models.serialized_dag import SerializedDagModel as SDM
+from airflow.models.taskinstancehistory import TaskInstanceHistory
 from airflow.providers.standard.operators.bash import BashOperator
 from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.providers.standard.operators.python import PythonOperator
@@ -584,6 +585,36 @@ class TestSerializedDagModel:
 
         # There should now be two versions of the DAG
         assert session.scalar(select(func.count()).select_from(DagVersion)) == 2
+
+    @pytest.mark.parametrize("reference", ["run", "history"])
+    def test_used_version_keeps_source_without_current_task_reference(self, dag_maker, session, reference):
+        with dag_maker("used_version_source", relative_fileloc="original.py", session=session) as dag:
+            EmptyOperator(task_id="task")
+        run = dag_maker.create_dagrun()
+        ti = run.task_instances[0]
+        original_version = ti.dag_version
+        original_snapshot = original_version.serialized_dag
+        original_hash = original_snapshot.dag_hash
+        if reference == "history":
+            TaskInstanceHistory.record_ti(ti, session=session)
+            # Retain only the history reference to this version.
+            run.created_dag_version_id = None
+            ti.dag_version = None
+        else:
+            session.delete(ti)
+        session.flush()
+
+        dag.relative_fileloc = "later.py"
+        assert SDM.write_dag(LazyDeserializedDAG.from_dag(dag), "dag_maker", session=session)
+        session.flush()
+        session.expire_all()
+
+        latest_version = DagVersion.get_latest_version(dag.dag_id, session=session)
+        assert latest_version.id != original_version.id
+        assert original_version.serialized_dag.dag_hash == original_hash
+        assert original_version.serialized_dag.data["dag"]["relative_fileloc"] == "original.py"
+        assert original_version.bundle_name == "dag_maker"
+        assert latest_version.serialized_dag.data["dag"]["relative_fileloc"] == "later.py"
 
     def test_hash_method_removes_fileloc_and_remains_consistent(self):
         """Test that the hash method removes fileloc before hashing."""

@@ -645,6 +645,9 @@ class TestUpdateDagParsingResults:
         # create a DAG and assign it a non-exist role.
         with dag_maker(
             dag_id="test_nonexist_access_control",
+            bundle_name="testing",
+            fileloc="test_nonexist_access_control.py",
+            relative_fileloc="test_nonexist_access_control.py",
             access_control={
                 "non_existing_role": {"can_edit", "can_read", "can_delete"},
             },
@@ -1029,7 +1032,7 @@ class TestUpdateDagParsingResults:
         time_machine.move_to(dt, tick=False)
 
         tasks = attrs.pop("_tasks_", None)
-        with dag_maker("dag", **attrs) as dag:
+        with dag_maker("dag", bundle_name="testing", **attrs) as dag:
             ...
         if tasks:
             dag.add_tasks(tasks)
@@ -1053,6 +1056,7 @@ class TestUpdateDagParsingResults:
         )
 
         orm_dag = session.get(DagModel, ("dag",))
+        assert orm_dag.has_import_errors is False
 
         for attrname, expected_value in expected.items():
             if attrname == "owners":
@@ -1063,75 +1067,88 @@ class TestUpdateDagParsingResults:
         assert orm_dag.last_parsed_time == dt
 
     def test_existing_dag_is_paused_upon_creation(self, testing_dag_bundle, session, dag_maker):
-        with dag_maker("dag_paused", schedule=None) as dag:
+        with dag_maker("dag_paused", bundle_name="testing", schedule=None) as dag:
             ...
         update_dag_parsing_results_in_db("testing", None, [dag], {}, 0.1, set(), session)
         orm_dag = session.get(DagModel, ("dag_paused",))
+        assert orm_dag.has_import_errors is False
         assert orm_dag.is_paused is False
 
-        with dag_maker("dag_paused", schedule=None, is_paused_upon_creation=True) as dag:
+        with dag_maker(
+            "dag_paused", bundle_name="testing", schedule=None, is_paused_upon_creation=True
+        ) as dag:
             ...
         update_dag_parsing_results_in_db("testing", None, [dag], {}, 0.1, set(), session)
         # Since the dag existed before, it should not follow the pause flag upon creation
         orm_dag = session.get(DagModel, ("dag_paused",))
+        assert orm_dag.has_import_errors is False
         assert orm_dag.is_paused is False
 
     def test_bundle_name_and_version_are_stored(self, testing_dag_bundle, session, dag_maker):
-        with dag_maker("mydag", schedule=None) as dag:
+        with dag_maker("mydag", bundle_name="testing", schedule=None) as dag:
             ...
         update_dag_parsing_results_in_db("testing", "1.0", [dag], {}, 0.1, set(), session)
         orm_dag = session.get(DagModel, "mydag")
+        assert orm_dag.has_import_errors is False
         assert orm_dag.bundle_name == "testing"
         assert orm_dag.bundle_version == "1.0"
 
     def test_max_active_tasks_explicit_value_is_used(self, testing_dag_bundle, session, dag_maker):
-        with dag_maker("dag_max_tasks", schedule=None, max_active_tasks=5) as dag:
+        with dag_maker("dag_max_tasks", bundle_name="testing", schedule=None, max_active_tasks=5) as dag:
             ...
         update_dag_parsing_results_in_db("testing", None, [dag], {}, 0.1, set(), session)
         orm_dag = session.get(DagModel, "dag_max_tasks")
+        assert orm_dag.has_import_errors is False
         assert orm_dag.max_active_tasks == 5
 
     def test_max_active_tasks_defaults_from_conf_when_none(self, testing_dag_bundle, session, dag_maker):
         # Override config so that when DAG.max_active_tasks is None, DagModel gets the configured default
         with conf_vars({("core", "max_active_tasks_per_dag"): "7"}):
-            with dag_maker("dag_max_tasks_default", schedule=None) as dag:
+            with dag_maker("dag_max_tasks_default", bundle_name="testing", schedule=None) as dag:
                 ...
             update_dag_parsing_results_in_db("testing", None, [dag], {}, 0.1, set(), session)
             orm_dag = session.get(DagModel, "dag_max_tasks_default")
+            assert orm_dag.has_import_errors is False
             assert orm_dag.max_active_tasks == 7
 
     def test_max_active_runs_explicit_value_is_used(self, testing_dag_bundle, session, dag_maker):
-        with dag_maker("dag_max_runs", schedule=None, max_active_runs=3) as dag:
+        with dag_maker("dag_max_runs", bundle_name="testing", schedule=None, max_active_runs=3) as dag:
             ...
         update_dag_parsing_results_in_db("testing", None, [dag], {}, 0.1, set(), session)
         orm_dag = session.get(DagModel, "dag_max_runs")
+        assert orm_dag.has_import_errors is False
         assert orm_dag.max_active_runs == 3
 
     def test_max_active_runs_defaults_from_conf_when_none(self, testing_dag_bundle, session, dag_maker):
         with conf_vars({("core", "max_active_runs_per_dag"): "4"}):
-            with dag_maker("dag_max_runs_default", schedule=None) as dag:
+            with dag_maker("dag_max_runs_default", bundle_name="testing", schedule=None) as dag:
                 ...
             update_dag_parsing_results_in_db("testing", None, [dag], {}, 0.1, set(), session)
             orm_dag = session.get(DagModel, "dag_max_runs_default")
+            assert orm_dag.has_import_errors is False
             assert orm_dag.max_active_runs == 4
 
     def test_max_consecutive_failed_dag_runs_explicit_value_is_used(
         self, testing_dag_bundle, session, dag_maker
     ):
-        with dag_maker("dag_max_failed_runs", schedule=None, max_consecutive_failed_dag_runs=2) as dag:
+        with dag_maker(
+            "dag_max_failed_runs", bundle_name="testing", schedule=None, max_consecutive_failed_dag_runs=2
+        ) as dag:
             ...
         update_dag_parsing_results_in_db("testing", None, [dag], {}, 0.1, set(), session)
         orm_dag = session.get(DagModel, "dag_max_failed_runs")
+        assert orm_dag.has_import_errors is False
         assert orm_dag.max_consecutive_failed_dag_runs == 2
 
     def test_max_consecutive_failed_dag_runs_defaults_from_conf_when_none(
         self, testing_dag_bundle, session, dag_maker
     ):
         with conf_vars({("core", "max_consecutive_failed_dag_runs_per_dag"): "6"}):
-            with dag_maker("dag_max_failed_runs_default", schedule=None) as dag:
+            with dag_maker("dag_max_failed_runs_default", bundle_name="testing", schedule=None) as dag:
                 ...
             update_dag_parsing_results_in_db("testing", None, [dag], {}, 0.1, set(), session)
             orm_dag = session.get(DagModel, "dag_max_failed_runs_default")
+            assert orm_dag.has_import_errors is False
             assert orm_dag.max_consecutive_failed_dag_runs == 6
 
 

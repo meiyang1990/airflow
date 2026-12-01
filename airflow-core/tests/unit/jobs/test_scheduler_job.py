@@ -25,6 +25,7 @@ import re
 from collections import Counter, deque
 from collections.abc import Callable, Generator, Iterator
 from contextlib import ExitStack, contextmanager
+from copy import deepcopy
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -36,7 +37,7 @@ import pendulum
 import psutil
 import pytest
 import time_machine
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, inspect as sa_inspect, select, update
 from sqlalchemy.orm import joinedload
 
 from airflow import settings
@@ -54,6 +55,7 @@ from airflow.executors.executor_constants import MOCK_EXECUTOR
 from airflow.executors.executor_loader import ExecutorLoader
 from airflow.executors.executor_utils import ExecutorName
 from airflow.executors.local_executor import LocalExecutor
+from airflow.executors.workloads.task import ExecuteTask
 from airflow.jobs.job import Job, run_job
 from airflow.jobs.scheduler_job_runner import SchedulerJobRunner
 from airflow.models.asset import (
@@ -1179,6 +1181,133 @@ class TestSchedulerJob:
             executor.debug_dump.assert_called_once()
 
         patch_traceback_extract_stack.assert_called()
+
+    @pytest.mark.parametrize(
+        "invalid",
+        [
+            None,
+            "missing_snapshot",
+            "missing_path",
+            "wrong_dag",
+            "missing_bundle",
+            "missing_version_id",
+            "empty_snapshot",
+            "invalid_dag_shape",
+            "invalid_compressed_snapshot",
+        ],
+    )
+    def test_dispatch_loads_version_before_detaching_and_isolates_bad_source(self, dag_maker, invalid):
+        good_id = f"source_good_{invalid}"
+        bad_id = f"source_bad_{invalid}"
+        dag_ids = [good_id] if invalid is None else [bad_id, good_id]
+        for dag_id in dag_ids:
+            with dag_maker(dag_id, relative_fileloc=f"{dag_id}.py", schedule=None):
+                EmptyOperator(task_id="task", priority_weight=100 if dag_id == bad_id else 1)
+            run = dag_maker.create_dagrun(state=DagRunState.RUNNING)
+            for ti in run.task_instances:
+                ti.state = TaskInstanceState.SCHEDULED
+            dag_maker.session.commit()
+
+        with create_session(scoped=False) as session:
+            if invalid is not None:
+                snapshot = session.scalar(
+                    select(SerializedDagModel).where(SerializedDagModel.dag_id == bad_id)
+                )
+                if invalid == "missing_snapshot":
+                    # Model retention/corruption without ORM relationship
+                    # synchronization rewriting the unrelated DagRun.dag_id.
+                    session.execute(delete(SerializedDagModel).where(SerializedDagModel.id == snapshot.id))
+                elif invalid == "missing_bundle":
+                    snapshot.dag_version.bundle_name = None
+                elif invalid == "missing_version_id":
+                    session.execute(
+                        update(TaskInstance).where(TaskInstance.dag_id == bad_id).values(dag_version_id=None)
+                    )
+                elif invalid == "empty_snapshot":
+                    snapshot._data = None
+                    snapshot._data_compressed = None
+                elif invalid == "invalid_compressed_snapshot":
+                    snapshot._data = None
+                    snapshot._data_compressed = b"invalid compressed data"
+                else:
+                    data = deepcopy(snapshot.data)
+                    if invalid == "missing_path":
+                        data["dag"].pop("relative_fileloc", None)
+                    elif invalid == "wrong_dag":
+                        data["dag"]["dag_id"] = "another_dag"
+                    else:
+                        data["dag"] = None
+                    snapshot._data = data
+                    snapshot._data_compressed = None
+
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+        # A fresh session must exercise exactly what production queries load,
+        # independently of relationships populated by dag_maker.
+        with create_session(scoped=False) as session:
+            queued = self.job_runner._executable_task_instances_to_queued(max_tis=32, session=session)
+            assert [ti.dag_id for ti in queued] == dag_ids
+            assert all(sa_inspect(ti).transient for ti in queued)
+            good = next(ti for ti in queued if ti.dag_id == good_id)
+            with assert_queries_count(0, session=session):
+                workload = ExecuteTask.make(good, generator=executor.jwt_generator)
+            assert str(workload.dag_rel_path) == f"{good_id}.py"
+            self.job_runner._enqueue_task_instances_with_queued_state(queued, executor, session=session)
+
+        assert [workload.ti.dag_id for workload in executor.queued_tasks.values()] == [good_id]
+        with create_session(scoped=False) as session:
+            good = session.scalar(select(TaskInstance).where(TaskInstance.dag_id == good_id))
+            assert good.state == TaskInstanceState.QUEUED
+            if invalid is not None:
+                bad = session.scalar(select(TaskInstance).where(TaskInstance.dag_id == bad_id))
+                assert bad.state == TaskInstanceState.FAILED
+                assert bad.start_date is not None
+                assert bad.end_date is not None
+                event = session.scalar(
+                    select(Log).where(Log.dag_id == bad_id, Log.event == "dag_source_validation_failed")
+                )
+                assert "DAG_SOURCE_VALIDATION_FAILED" in event.extra
+                assert str(bad.dag_version_id if bad.dag_version_id is not None else bad.id) in event.extra
+
+    def test_invalid_source_does_not_fail_newer_attempt(self, dag_maker):
+        dag_id = "source_validation_newer_attempt"
+        with dag_maker(dag_id, relative_fileloc="original.py", schedule=None):
+            EmptyOperator(task_id="task")
+        run = dag_maker.create_dagrun(state=DagRunState.RUNNING)
+        ti = run.task_instances[0]
+        ti.state = TaskInstanceState.SCHEDULED
+        snapshot = ti.dag_version.serialized_dag
+        data = deepcopy(snapshot.data)
+        data["dag"].pop("relative_fileloc", None)
+        snapshot._data = data
+        snapshot._data_compressed = None
+        dag_maker.session.commit()
+        executor = MockExecutor(do_update=False)
+        self.job_runner = SchedulerJobRunner(Job(), executors=[executor])
+
+        with create_session(scoped=False) as session:
+            (old_attempt,) = self.job_runner._executable_task_instances_to_queued(max_tis=1, session=session)
+            next_try = old_attempt.try_number + 1
+            session.execute(
+                update(TaskInstance)
+                .where(TaskInstance.id == old_attempt.id)
+                .values(try_number=next_try, state=TaskInstanceState.SCHEDULED)
+            )
+            self.job_runner._enqueue_task_instances_with_queued_state(
+                [old_attempt], executor, session=session
+            )
+
+        assert not executor.queued_tasks
+        with create_session(scoped=False) as session:
+            current = session.scalar(select(TaskInstance).where(TaskInstance.dag_id == dag_id))
+            assert current.try_number == next_try
+            assert current.state == TaskInstanceState.SCHEDULED
+            assert (
+                session.scalar(
+                    select(Log).where(Log.dag_id == dag_id, Log.event == "dag_source_validation_failed")
+                )
+                is None
+            )
 
     def test_find_executable_task_instances_backfill(self, dag_maker):
         dag_id = "SchedulerJobTest.test_find_executable_task_instances_backfill"
@@ -2445,11 +2574,10 @@ class TestSchedulerJob:
         assert ti.state == State.NONE
         mock_queue_workload.assert_not_called()
 
-    def test_enqueue_task_instances_skips_ti_without_dag_version_id(self, dag_maker, session, caplog):
-        """Task instances without dag_version_id are not enqueued and an error is logged."""
+    def test_enqueue_task_instances_fails_ti_without_dag_version_id(self, dag_maker, session, caplog):
+        """A missing version fails only that queued task and records its reason."""
         dag_id = "SchedulerJobTest.test_enqueue_task_instances_skips_ti_without_dag_version_id"
         task_id_1 = "dummy"
-        session = settings.Session()
         with dag_maker(dag_id=dag_id, start_date=DEFAULT_DATE, session=session):
             task1 = EmptyOperator(task_id=task_id_1)
 
@@ -2458,21 +2586,26 @@ class TestSchedulerJob:
 
         dr1 = dag_maker.create_dagrun()
         ti = dr1.get_task_instance(task1.task_id, session)
-        ti.state = State.SCHEDULED
+        ti.state = State.QUEUED
         ti.dag_version_id = None
         session.merge(ti)
         session.commit()
 
-        with patch.object(BaseExecutor, "queue_workload") as mock_queue_workload:
+        with patch.object(BaseExecutor, "queue_workload", autospec=True) as mock_queue_workload:
             with caplog.at_level("WARNING", logger="airflow.jobs.scheduler_job_runner"):
                 self.job_runner._enqueue_task_instances_with_queued_state(
                     [ti], executor=self.job_runner.executor, session=session
                 )
 
         mock_queue_workload.assert_not_called()
-        assert any(
-            "does not have a dag_version_id set, cannot be enqueued" in rec.message for rec in caplog.records
+        assert any("DAG_SOURCE_VALIDATION_FAILED" in rec.message for rec in caplog.records)
+        session.refresh(ti)
+        assert ti.state == State.FAILED
+        session.flush()
+        event = session.scalar(
+            select(Log).where(Log.dag_id == dag_id, Log.event == "dag_source_validation_failed")
         )
+        assert str(ti.id) in event.extra
         session.rollback()
 
     @pytest.mark.parametrize(
@@ -8732,6 +8865,10 @@ class TestSchedulerJobQueriesCount:
         ):
             dagruns = []
             dagbag = DagBag(dag_folder=ELASTIC_DAG_FILE, include_examples=False)
+            # DagBag is given a full filename here; production parsing supplies
+            # paths relative to the bundle root. Store that valid source identity.
+            for dag in dagbag.dags.values():
+                dag.relative_fileloc = Path(ELASTIC_DAG_FILE).name
             sync_bag_to_db(dagbag, "testing", None)
 
             for i, dag in enumerate(dagbag.dags.values()):

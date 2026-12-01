@@ -185,6 +185,7 @@
         "fail_fast": { "type": "boolean", "default": false },
         "fileloc": { "type" : "string"},
         "relative_fileloc": { "type" : "string"},
+        "dag_id_config_prefix": { "type": ["string", "null"], "default": null },
         "_processor_dags_folder": {
             "anyOf": [
                 { "type": "null" },

@@ -136,7 +136,7 @@ def get_import_errors(
     readable_dag_ids = auth_manager.get_authorized_dag_ids(method="GET", user=user)
 
     # Subquery for files that have any DAGs
-    files_with_any_dags = select(DagModel.relative_fileloc).distinct().subquery()
+    files_with_any_dags = select(DagModel.bundle_name, DagModel.relative_fileloc).distinct().subquery()
 
     # CTE for DAGs the user can read
     visible_files_cte = (
@@ -151,7 +151,10 @@ def get_import_errors(
         select(ParseImportError, visible_files_cte.c.dag_id)
         .outerjoin(
             files_with_any_dags,
-            ParseImportError.filename == files_with_any_dags.c.relative_fileloc,
+            and_(
+                ParseImportError.filename == files_with_any_dags.c.relative_fileloc,
+                ParseImportError.bundle_name == files_with_any_dags.c.bundle_name,
+            ),
         )
         .outerjoin(
             visible_files_cte,

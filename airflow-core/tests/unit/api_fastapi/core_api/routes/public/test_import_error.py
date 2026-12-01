@@ -495,7 +495,8 @@ class TestGetImportErrors:
         assert response_json["import_errors"][0]["bundle_name"] == BUNDLE_NAME
         assert response_json["import_errors"][0]["filename"] == FILENAME1
 
-        # Now test that removing the bundle_name from the DagModel causes the import error to not be returned
+        # Moving the only DagModel to another bundle leaves the errored file
+        # without any DAGs. It must follow the existing no-DAG error policy.
         session.add(DagBundleModel(name="another_bundle_name"))
         session.flush()
         dag_model1 = session.get(DagModel, dag_id1)
@@ -505,11 +506,39 @@ class TestGetImportErrors:
 
         response2 = test_client.get("/importErrors")
 
-        # Assert - should return 0 entries because bundle_name no longer matches
         assert response2.status_code == 200
         response_json2 = response2.json()
-        assert response_json2["total_entries"] == 0
-        assert response_json2["import_errors"] == []
+        assert response_json2["total_entries"] == 1
+        assert response_json2["import_errors"][0]["bundle_name"] == BUNDLE_NAME
+        assert response_json2["import_errors"][0]["filename"] == FILENAME1
+
+    @mock.patch("airflow.api_fastapi.core_api.routes.public.import_error.get_auth_manager", autospec=True)
+    def test_conflict_details_are_returned_for_rejected_file_in_another_bundle(
+        self, mock_get_auth_manager, test_client, not_permitted_dag_model, session
+    ):
+        set_mock_auth_manager__get_authorized_dag_ids(mock_get_auth_manager, set())
+        detail = (
+            f"DAG_ID_CONFLICT: DAG ID 'occupied' is already registered by {BUNDLE_NAME}:{FILENAME1}; "
+            f"refusing registration from rejected_bundle:{FILENAME1}. Choose an unused DAG ID."
+        )
+        session.add(
+            ParseImportError(
+                bundle_name="rejected_bundle", filename=FILENAME1, stacktrace=detail, timestamp=TIMESTAMP1
+            )
+        )
+        session.commit()
+
+        response = test_client.get("/importErrors")
+
+        assert response.status_code == 200
+        errors = response.json()["import_errors"]
+        rejected_error = next(error for error in errors if error["bundle_name"] == "rejected_bundle")
+        assert rejected_error["filename"] == FILENAME1
+        assert rejected_error["stack_trace"] == detail
+        # The inaccessible DAG in the other bundle still has its error hidden.
+        assert not any(
+            error["bundle_name"] == BUNDLE_NAME and error["filename"] == FILENAME1 for error in errors
+        )
 
     @mock.patch("airflow.api_fastapi.core_api.routes.public.import_error.get_auth_manager")
     def test_get_import_errors__no_dag_in_dagmodel(self, mock_get_auth_manager, test_client, import_errors):

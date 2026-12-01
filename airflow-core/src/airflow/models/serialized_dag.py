@@ -46,6 +46,7 @@ from airflow.models.dagcode import DagCode
 from airflow.models.dagrun import DagRun
 from airflow.models.deadline_alert import DeadlineAlert as DeadlineAlertModel
 from airflow.models.taskinstance import TaskInstance
+from airflow.models.taskinstancehistory import TaskInstanceHistory
 from airflow.serialization.dag_dependency import DagDependency
 from airflow.serialization.definitions.assets import SerializedAssetUniqueKey as UKey
 from airflow.serialization.definitions.deadline import DeadlineAlertFields
@@ -671,9 +672,9 @@ class SerializedDagModel(Base):
             log.debug("Serialized DAG (%s) is unchanged. Skipping writing to DB", dag.dag_id)
             return False
 
-        has_task_instances: bool = False
+        version_in_use: bool = False
         if dag_version:
-            has_task_instances = bool(
+            version_in_use = bool(
                 session.scalar(
                     select(
                         exists().where(
@@ -681,14 +682,22 @@ class SerializedDagModel(Base):
                             TaskInstance.dag_id == dag.dag_id,
                             TaskInstance.dag_version_id == dag_version.id,
                         )
+                        | exists().where(
+                            TaskInstanceHistory.dag_id == dag.dag_id,
+                            TaskInstanceHistory.dag_version_id == dag_version.id,
+                        )
+                        | exists().where(
+                            DagRun.dag_id == dag.dag_id,
+                            DagRun.created_dag_version_id == dag_version.id,
+                        )
                     )
                 )
             )
 
-        if dag_version and not has_task_instances:
+        if dag_version and not version_in_use:
             # This is for dynamic DAGs that the hashes changes often. We should update
             # the serialized dag, the dag_version and the dag_code instead of a new version
-            # if the dag_version is not associated with any task instances
+            # only if no run, task instance or task history references the version.
 
             # Use direct UPDATE to avoid loading the full serialized DAG
             result = session.execute(

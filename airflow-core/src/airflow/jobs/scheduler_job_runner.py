@@ -54,6 +54,7 @@ from airflow.dag_processing.bundles.base import BundleUsageTrackingManager
 from airflow.exceptions import DagNotFound
 from airflow.executors import workloads
 from airflow.executors.executor_loader import ExecutorLoader
+from airflow.executors.workloads.task import DagSourceValidationError
 from airflow.jobs.base_job_runner import BaseJobRunner
 from airflow.jobs.job import Job, JobState, perform_heartbeat
 from airflow.models import Deadline, Log
@@ -629,7 +630,10 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                     ranked_query.c.logical_date_for_ordering,
                     ranked_query.c.map_index_for_ordering,
                 )
-                .options(selectinload(TI.dag_model))
+                .options(
+                    selectinload(TI.dag_model),
+                    selectinload(TI.dag_version).joinedload(DagVersion.serialized_dag),
+                )
             )
 
             query = query.limit(max_tis)
@@ -962,14 +966,6 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
             if ti.dag_run.state in State.finished_dr_states:
                 ti.set_state(None, session=session)
                 continue
-            if not ti.dag_version_id:
-                self.log.warning(
-                    "TaskInstance %s does not have a dag_version_id set, cannot be enqueued. "
-                    "This would get unstuck and dag_version_id updated.",
-                    ti,
-                )
-                continue
-
             self.log.debug(
                 "Queueing workload for TI: %s id=%s try_number=%d state=%s scheduler_job_id=%s executor=%s",
                 ti,
@@ -979,11 +975,37 @@ class SchedulerJobRunner(BaseJobRunner, LoggingMixin):
                 self.job.id,
                 executor,
             )
-            workload = workloads.ExecuteTask.make(
-                ti,
-                generator=executor.jwt_generator,
-                sentry_integration=_get_sentry_integration(executor),
-            )
+            try:
+                workload = workloads.ExecuteTask.make(
+                    ti,
+                    generator=executor.jwt_generator,
+                    sentry_integration=_get_sentry_integration(executor),
+                )
+            except DagSourceValidationError as exc:
+                message = f"DAG_SOURCE_VALIDATION_FAILED: {exc}. Task was not dispatched."
+                self.log.error("%s task_instance=%s", message, ti.key)
+                # The TI is transient here. Update only this queued attempt,
+                # without merging its potentially outdated DAG relationships.
+                now = timezone.utcnow()
+                result = session.execute(
+                    update(TI)
+                    .where(
+                        TI.id == ti.id, TI.try_number == ti.try_number, TI.state == TaskInstanceState.QUEUED
+                    )
+                    .values(
+                        state=TaskInstanceState.FAILED,
+                        start_date=func.coalesce(TI.start_date, now),
+                        end_date=now,
+                        duration=(now - (ti.start_date or now)).total_seconds(),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                if result.rowcount:
+                    # The task's Event Log API exposes this durable failure reason.
+                    session.add(
+                        Log(event="dag_source_validation_failed", task_instance=ti.key, extra=message)
+                    )
+                continue
             executor.queue_workload(workload, session=session)
 
     def _critical_section_enqueue_task_instances(self, session: Session) -> int:
