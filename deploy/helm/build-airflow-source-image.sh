@@ -49,8 +49,10 @@ source "${SCRIPT_DIR}/docker-preflight.sh"
 ensure_docker_environment
 
 if [[ "${USE_CHINA_APT_MIRROR}" == "true" ]]; then
+    MARIADB_REPOSITORY_URL="${MARIADB_REPOSITORY_URL-https://mirrors.aliyun.com/mariadb/repo/10.11/debian}"
     APT_MIRROR_CMD="sed -i 's|http://deb.debian.org/debian-security|https://mirrors.aliyun.com/debian-security|g; s|http://deb.debian.org/debian|https://mirrors.aliyun.com/debian|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true"
 else
+    MARIADB_REPOSITORY_URL="${MARIADB_REPOSITORY_URL-}"
     APT_MIRROR_CMD=""
 fi
 
@@ -89,6 +91,7 @@ AIRFLOW_IMAGE=${AIRFLOW_IMAGE}
 PYPI_INDEX_URL=${PYPI_INDEX_URL}
 UV_INDEX_URL=${UV_INDEX_URL}
 INSTALL_DOCKER_CLI=false
+MARIADB_REPOSITORY_URL=${MARIADB_REPOSITORY_URL}
 DISABLE_UV_EXCLUDE_NEWER_FOR_MIRROR=${DISABLE_UV_EXCLUDE_NEWER_FOR_MIRROR}
 EOF
 
@@ -100,6 +103,7 @@ echo "  platform:  ${PLATFORM}"
 echo "  push:      ${PUSH_IMAGE}"
 echo "  pypi:      ${PYPI_INDEX_URL}"
 echo "  uv index:  ${UV_INDEX_URL}"
+echo "  mariadb:   ${MARIADB_REPOSITORY_URL:-official default}"
 echo "  uv cutoff: relax exclude-newer for mirror metadata = ${DISABLE_UV_EXCLUDE_NEWER_FOR_MIRROR}"
 echo "  image Docker CLI: disabled"
 echo "  tag file:  ${IMAGE_TAG_FILE}"
@@ -120,6 +124,7 @@ build_args=(
     --build-arg "DISABLE_UV_EXCLUDE_NEWER_FOR_MIRROR=${DISABLE_UV_EXCLUDE_NEWER_FOR_MIRROR}"
     --build-arg PYTHON_LTO=false
     --build-arg INSTALL_DOCKER_CLI=false
+    --build-arg "MARIADB_REPOSITORY_URL=${MARIADB_REPOSITORY_URL}"
     --build-arg "DEV_APT_COMMAND=${APT_MIRROR_CMD}"
     --build-arg "RUNTIME_APT_COMMAND=${APT_MIRROR_CMD}"
     -t "${AIRFLOW_IMAGE}"

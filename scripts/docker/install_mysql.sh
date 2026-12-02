@@ -26,6 +26,7 @@ declare -a packages
 
 # https://mariadb.org/about/#maintenance-policy
 readonly MARIADB_LTS_VERSION="10.11"
+readonly MARIADB_REPOSITORY_URL="${MARIADB_REPOSITORY_URL:-https://archive.mariadb.org/mariadb-${MARIADB_LTS_VERSION}/repo/debian}"
 
 : "${INSTALL_MYSQL_CLIENT:?Should be true or false}"
 : "${INSTALL_MYSQL_CLIENT_TYPE:-mariadb}"
@@ -106,7 +107,7 @@ install_mariadb_client() {
     echo "${COLOR_YELLOW}MariaDB client protocol-compatible with MySQL client.${COLOR_RESET}"
     echo
 
-    echo "deb [arch=amd64,arm64] https://archive.mariadb.org/mariadb-${MARIADB_LTS_VERSION}/repo/debian/ $(lsb_release -cs) main" > \
+    echo "deb [arch=amd64,arm64] ${MARIADB_REPOSITORY_URL%/}/ $(lsb_release -cs) main" > \
         /etc/apt/sources.list.d/mariadb.list
     # Make sure that dependencies from MariaDB repo are preferred over Debian dependencies
     printf "Package: *\nPin: release o=MariaDB\nPin-Priority: 999\n" > /etc/apt/preferences.d/mariadb

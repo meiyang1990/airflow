@@ -191,6 +191,13 @@ for examples of using those arguments.
 |                                     |                                          | installed                                |
 +-------------------------------------+------------------------------------------+------------------------------------------+
 
+Use ``MARIADB_REPOSITORY_URL`` to override the MariaDB Debian repository when the default
+``https://archive.mariadb.org/mariadb-10.11/repo/debian`` redirects to an unreachable mirror.
+The URL must provide MariaDB 10.11 packages for the image's Debian release. For example, add
+``--build-arg MARIADB_REPOSITORY_URL=https://mirrors.aliyun.com/mariadb/repo/10.11/debian``
+to your source build command. This applies to both build and runtime stages and preserves
+APT signature verification. An empty value uses the default repository.
+
 Installing Airflow using different methods
 ..........................................
 
