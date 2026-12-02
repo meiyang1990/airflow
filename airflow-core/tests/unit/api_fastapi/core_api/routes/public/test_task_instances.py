@@ -6451,7 +6451,10 @@ class TestTaskInstanceAIDiagnosis:
             updated_at=now,
         )
 
-    def test_ai_diagnosis_returns_cached_result(self, test_client, session, create_task_instance):
+    @pytest.mark.parametrize("force_refresh", [False, True])
+    def test_ai_diagnosis_returns_cached_result(
+        self, test_client, session, create_task_instance, force_refresh
+    ):
         ti = create_task_instance(task_id="ai_diagnosis_route", state=State.FAILED)
         ti.try_number = self.TRY_NUMBER
         session.merge(ti)
@@ -6465,10 +6468,13 @@ class TestTaskInstanceAIDiagnosis:
             ) as resource_mock,
             mock.patch(
                 "airflow.api_fastapi.core_api.routes.public.task_instances.diagnose_task_instance",
+                autospec=True,
                 return_value=(diagnosis, True),
             ) as diagnose_mock,
         ):
-            response = test_client.get(self._diagnosis_url(ti))
+            response = test_client.get(
+                self._diagnosis_url(ti) + f"&force_refresh={str(force_refresh).lower()}"
+            )
 
         assert response.status_code == 200
         body = response.json()
@@ -6484,6 +6490,7 @@ class TestTaskInstanceAIDiagnosis:
             }
         ]
         diagnose_mock.assert_called_once()
+        assert diagnose_mock.call_args.kwargs["force_refresh"] is force_refresh
         resource_mock.assert_not_called()
         assert "resource_analysis" not in body
 

@@ -966,6 +966,7 @@ def get_task_instance_ai_diagnosis(
     dag_bag: DagBagDep,
     session: SessionDep,
     user: GetUserDep,
+    force_refresh: bool = False,
 ) -> TaskInstanceAIDiagnosisResponse:
     """Diagnose the failure cause of a failed task attempt."""
     task_state = _get_task_attempt_state(
@@ -992,6 +993,7 @@ def get_task_instance_ai_diagnosis(
             try_number=try_number,
             dag_bag=dag_bag,
             session=session,
+            force_refresh=force_refresh,
         )
     except (AIDiagnosisDisabledError, AIDiagnosisTaskNotFoundError) as error:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error

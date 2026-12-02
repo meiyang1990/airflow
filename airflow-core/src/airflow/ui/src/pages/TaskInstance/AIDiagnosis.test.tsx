@@ -16,6 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+
 /* eslint-disable max-lines */
 import "@testing-library/jest-dom";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -47,6 +48,7 @@ vi.mock("react-i18next", () => ({
         "aiDiagnosis.error": `失败原因分析失败：${options?.message}`,
         "aiDiagnosis.loading": "正在分析任务日志...",
         "aiDiagnosis.logLines": `原始日志 ${options?.count} 行`,
+        "aiDiagnosis.regenerate": "重新诊断",
         "aiDiagnosis.resourceAnalysis.advisory": "配置建议仅供参考，不会自动执行。",
         "aiDiagnosis.resourceAnalysis.columns.allocationConcern": "分配问题",
         "aiDiagnosis.resourceAnalysis.columns.dataQuality": "数据质量",
@@ -182,7 +184,9 @@ describe("AIDiagnosis", () => {
     expect(await screen.findByText(resourceAnalysis.summary)).toBeInTheDocument();
     expect(screen.getByText("Database timeout")).toBeInTheDocument();
     expect(screen.getByText("Increase worker memory allocation.")).toBeInTheDocument();
-    expect(axios.get).toHaveBeenCalledWith(`${baseUrl}/aiDiagnosis`, { params: { try_number: 2 } });
+    expect(axios.get).toHaveBeenCalledWith(`${baseUrl}/aiDiagnosis`, {
+      params: { force_refresh: true, try_number: 2 },
+    });
     expect(axios.get).toHaveBeenCalledWith(`${baseUrl}/aiResourceAnalysis`, { params: { try_number: 2 } });
   });
 
@@ -275,6 +279,43 @@ describe("AIDiagnosis", () => {
     fireEvent.click(await screen.findByRole("button", { name: /AI诊断/u }));
     expect(await screen.findByText(resourceAnalysis.summary)).toBeInTheDocument();
     expect(axios.get).not.toHaveBeenCalledWith(`${baseUrl}/aiDiagnosis`, expect.anything());
+  });
+
+  it("can regenerate a cached failure diagnosis", async () => {
+    mockRequests();
+    render(<AIDiagnosis />, { wrapper: Wrapper });
+    fireEvent.click(await screen.findByRole("button", { name: /AI诊断/u }));
+    expect(await screen.findByText(diagnosis.summary)).toBeInTheDocument();
+    vi.mocked(axios.get).mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "重新诊断" }));
+    await waitFor(() =>
+      expect(axios.get).toHaveBeenCalledExactlyOnceWith(`${baseUrl}/aiDiagnosis`, {
+        params: { force_refresh: true, try_number: 2 },
+      }),
+    );
+  });
+
+  it("shows absent Ray data as information while retaining failure diagnosis", async () => {
+    vi.mocked(axios.get).mockImplementation((url) => {
+      if (url.endsWith("/aiResourceAnalysis")) {
+        return Promise.reject({
+          response: {
+            data: { detail: "Ray Dashboard data is not available for this task instance" },
+            status: 404,
+          },
+        });
+      }
+      if (url.endsWith("/latest")) {
+        return Promise.reject({ response: { status: 404 } });
+      }
+
+      return Promise.resolve({ data: diagnosis });
+    });
+    render(<AIDiagnosis />, { wrapper: Wrapper });
+    fireEvent.click(await screen.findByRole("button", { name: /AI诊断/u }));
+    expect(await screen.findByText("此任务尝试没有可用的 Ray Dashboard 数据。")).toBeInTheDocument();
+    expect(await screen.findByText(diagnosis.summary)).toBeInTheDocument();
+    expect(screen.queryByText(/资源分析失败/u)).not.toBeInTheDocument();
   });
 
   it("preserves category ordering and cache indicators for existing failure history", async () => {

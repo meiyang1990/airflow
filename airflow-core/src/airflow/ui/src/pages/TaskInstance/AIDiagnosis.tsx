@@ -123,12 +123,14 @@ const diagnosisHistoryQueryKey = ({
 
 const getAIDiagnosis = async ({
   dagId,
+  forceRefresh,
   mapIndex,
   runId,
   taskId,
   tryNumber,
 }: {
   dagId: string;
+  forceRefresh?: boolean;
   mapIndex: number;
   runId: string;
   taskId: string;
@@ -139,7 +141,7 @@ const getAIDiagnosis = async ({
       `${OpenAPI.BASE}/api/v2/dags/${encodeURIComponent(dagId)}/dagRuns/${encodeURIComponent(
         runId,
       )}/taskInstances/${encodeURIComponent(taskId)}/${mapIndex}/aiDiagnosis`,
-      { params: { try_number: tryNumber } },
+      { params: { ...(forceRefresh ? { force_refresh: true } : {}), try_number: tryNumber } },
     )
     .then((response) => response.data);
 
@@ -247,6 +249,7 @@ export const AIDiagnosis = () => {
     queryFn: () =>
       getAIDiagnosis({
         dagId,
+        forceRefresh: true,
         mapIndex: parsedMapIndex,
         runId,
         taskId,
@@ -288,6 +291,12 @@ export const AIDiagnosis = () => {
 
   const diagnosis = aiDiagnosisQuery.data ?? aiDiagnosisHistoryQuery.data ?? undefined;
   const resourceAnalysis = resourceAnalysisQuery.data;
+  const resourceUnavailable =
+    resourceAnalysisQuery.isError &&
+    axios.isAxiosError(resourceAnalysisQuery.error) &&
+    resourceAnalysisQuery.error.response?.status === 404 &&
+    (resourceAnalysisQuery.error.response.data as { detail?: string } | undefined)?.detail ===
+      "Ray Dashboard data is not available for this task instance";
   const isAnalyzing = aiDiagnosisQuery.isFetching || resourceAnalysisQuery.isFetching;
   const rows = useMemo(
     () =>
@@ -317,14 +326,25 @@ export const AIDiagnosis = () => {
           {diagnosis?.cached === true ? (
             <Badge colorPalette="blue">{translate("aiDiagnosis.cached")}</Badge>
           ) : undefined}
-          {(resourceAnalysis === undefined || (isFailed && diagnosis === undefined)) &&
+          {isFailed && diagnosis !== undefined ? (
+            <Button
+              disabled={!canDiagnose || isAnalyzing}
+              onClick={() => void aiDiagnosisQuery.refetch()}
+              size="sm"
+              variant="outline"
+            >
+              {translate("aiDiagnosis.regenerate", { defaultValue: "重新诊断" })}
+            </Button>
+          ) : undefined}
+          {((resourceAnalysis === undefined && !resourceUnavailable) ||
+            (isFailed && diagnosis === undefined)) &&
           !aiDiagnosisHistoryQuery.isFetching ? (
             <Button
               colorPalette="brand"
               disabled={!canDiagnose || isAnalyzing}
               onClick={() => {
                 setHasRequestedDiagnosis(true);
-                if (resourceAnalysis === undefined) {
+                if (resourceAnalysis === undefined && !resourceUnavailable) {
                   void resourceAnalysisQuery.refetch();
                 }
                 if (isFailed && diagnosis === undefined) {
@@ -353,9 +373,16 @@ export const AIDiagnosis = () => {
         </Alert>
       ) : undefined}
 
-      {resourceAnalysisQuery.isError ? (
+      {resourceUnavailable ? (
+        <Alert status="info">
+          {translate("aiDiagnosis.resourceAnalysis.unavailable", {
+            defaultValue: "此任务尝试没有可用的 Ray Dashboard 数据。",
+          })}
+        </Alert>
+      ) : resourceAnalysisQuery.isError ? (
         <Alert status="error">
           {translate("aiDiagnosis.resourceAnalysis.error", {
+            defaultValue: "资源分析失败：{{message}}",
             message: getErrorMessage(resourceAnalysisQuery.error),
           })}
         </Alert>

@@ -15,6 +15,7 @@
     "logLines": "原始日志 {{count}} 行",
     "noItems": "模型未返回结构化诊断项。",
     "run": "AI诊断",
+    "regenerate": "重新诊断",
     "summary": "诊断摘要",
     "title": "AI诊断",
     "completedRayOnly": "仅已完成且具有 Ray 数据的任务实例支持 AI 分析。",

@@ -34,6 +34,7 @@ from airflow.api_fastapi.core_api.services.public.task_instance_ai_diagnosis imp
     extract_diagnosis_log_excerpt,
 )
 from airflow.models.log import Log
+from airflow.models.task_instance_ai_diagnosis import TaskInstanceAIDiagnosis
 from airflow.models.taskinstance import TaskInstance
 from airflow.utils import timezone
 from airflow.utils.state import TaskInstanceState
@@ -77,6 +78,40 @@ def test_read_audit_log_lines_scopes_events_to_task_attempt(session, map_index):
 
 
 @pytest.mark.db_test
+@pytest.mark.parametrize("map_index", [-1, 0, 3])
+def test_read_audit_logs_includes_manual_state_change_from_extra(session, map_index):
+    identity = {"dag_id": "manual_kill", "run_id": "run", "task_id": "task"}
+    for extra, minute in [
+        ({"map_index": str(map_index), "new_state": "failed"}, 2),
+        ({"map_index": map_index, "new_state": "failed"}, 3),
+        ({"map_index": str(map_index + 1), "new_state": "failed"}, 2),
+        ({"map_index": str(map_index), "new_state": "failed"}, 0),
+        ({"map_index": str(map_index), "new_state": "failed"}, 5),
+        ({"new_state": "failed"}, 2),
+        ([], 2),
+    ]:
+        entry = Log(event="patch_task_instance", owner="storm", extra=json.dumps(extra), **identity)
+        entry.dttm = timezone.datetime(2026, 12, 2, 5, minute)
+        session.add(entry)
+    session.flush()
+
+    entries = [
+        json.loads(line)
+        for line in _read_audit_log_lines(
+            **identity,
+            map_index=map_index,
+            try_number=2,
+            start_date=timezone.datetime(2026, 12, 2, 5, 1),
+            end_date=timezone.datetime(2026, 12, 2, 5, 4),
+            session=session,
+        )
+    ]
+
+    assert len(entries) == 2
+    assert all(entry["event"] == "patch_task_instance" and entry["owner"] == "storm" for entry in entries)
+
+
+@pytest.mark.db_test
 def test_read_audit_log_lines_keeps_recent_events_in_chronological_order(session, monkeypatch):
     monkeypatch.setattr(diagnosis_service, "MAX_AUDIT_LOG_ENTRIES", 2)
     identity = {
@@ -97,13 +132,53 @@ def test_read_audit_log_lines_keeps_recent_events_in_chronological_order(session
     assert [entry["event"] for entry in entries] == ["middle", "latest"]
 
 
+@pytest.mark.db_test
+@pytest.mark.parametrize("noise", ["other_map", "later_attempt"])
+def test_read_audit_log_limit_applies_after_attempt_filtering(session, monkeypatch, noise):
+    monkeypatch.setattr(diagnosis_service, "MAX_AUDIT_LOG_ENTRIES", 2)
+    identity = {"dag_id": f"audit_limit_{noise}", "run_id": "run", "task_id": "task"}
+    for second in range(1, 4):
+        entry = Log(event=f"match-{second}", extra='{"map_index":"0"}', **identity)
+        entry.dttm = timezone.datetime(2026, 12, 2, 5, 0, second)
+        session.add(entry)
+    for index in range(3):
+        entry = Log(
+            event="unrelated",
+            extra=json.dumps({"map_index": "1" if noise == "other_map" else "0"}),
+            **identity,
+        )
+        entry.dttm = timezone.datetime(2026, 12, 2, 5, 0, (10 if noise == "other_map" else 40) + index)
+        session.add(entry)
+    session.flush()
+
+    entries = [
+        json.loads(line)
+        for line in _read_audit_log_lines(
+            **identity,
+            map_index=0,
+            try_number=2,
+            start_date=timezone.datetime(2026, 12, 2, 5),
+            end_date=timezone.datetime(2026, 12, 2, 5, 0, 30),
+            session=session,
+        )
+    ]
+
+    assert [entry["event"] for entry in entries] == ["match-2", "match-3"]
+
+
 @pytest.mark.parametrize("audit_lines", [[], ['{"event": "failed", "extra": "worker terminated"}']])
-def test_diagnose_task_instance_sends_audit_logs_to_model(mocker, audit_lines):
+@pytest.mark.parametrize("force_refresh", [False, True])
+def test_diagnose_task_instance_sends_audit_logs_to_model(mocker, audit_lines, force_refresh):
     identity = {"dag_id": "dag", "run_id": "run", "task_id": "task", "map_index": -1, "try_number": 2}
     session = mocker.Mock(spec=Session)
     ti = mocker.Mock(spec=TaskInstance, state=TaskInstanceState.FAILED)
     mocker.patch.object(diagnosis_service, "is_ai_diagnosis_enabled", return_value=True)
-    mocker.patch.object(diagnosis_service, "get_task_instance_ai_diagnosis", return_value=None)
+    stored = (
+        TaskInstanceAIDiagnosis(**identity, summary="old diagnosis", status="success")
+        if force_refresh
+        else None
+    )
+    mocker.patch.object(diagnosis_service, "get_task_instance_ai_diagnosis", return_value=stored)
     mocker.patch.object(diagnosis_service, "_get_task_instance_attempt", return_value=ti)
     mocker.patch.object(diagnosis_service, "_attach_task_to_ti", autospec=True)
     mocker.patch.object(diagnosis_service, "_read_log_lines", return_value=["task failed"])
@@ -117,10 +192,17 @@ def test_diagnose_task_instance_sends_audit_logs_to_model(mocker, audit_lines):
         return_value={"content": '{"summary": "failed", "items": []}'},
     )
 
-    _, cached = diagnose_task_instance(**identity, dag_bag=None, session=session)
+    diagnosis, cached = diagnose_task_instance(
+        **identity, dag_bag=None, session=session, force_refresh=force_refresh
+    )
 
     assert not cached
-    audit_reader.assert_called_once_with(**identity, session=session)
+    assert diagnosis.summary == "failed"
+    if force_refresh:
+        assert diagnosis is stored
+    audit_reader.assert_called_once_with(
+        **identity, start_date=ti.start_date, end_date=ti.end_date, session=session
+    )
     prompt = proxy.call_args.kwargs["messages"][1]["content"]
     assert "task failed" in prompt
     assert "任务审计日志" in prompt
@@ -129,6 +211,49 @@ def test_diagnose_task_instance_sends_audit_logs_to_model(mocker, audit_lines):
         assert audit_lines[0] in prompt
     else:
         assert "无匹配的审计日志" in prompt
+
+
+@pytest.mark.parametrize("has_cached_diagnosis", [False, True])
+@pytest.mark.parametrize(
+    "response", [{}, {"content": None}, {"content": ""}, {"content": " \n "}, {"content": 1}]
+)
+def test_empty_diagnosis_response_does_not_change_storage(mocker, has_cached_diagnosis, response):
+    identity = {"dag_id": "dag", "run_id": "run", "task_id": "task", "map_index": -1, "try_number": 2}
+    session = mocker.Mock(spec=Session)
+    ti = mocker.Mock(spec=TaskInstance, state=TaskInstanceState.FAILED)
+    stored = (
+        TaskInstanceAIDiagnosis(
+            **identity,
+            summary="Original diagnosis",
+            diagnosis_items=[{"finding": "Original finding"}],
+            raw_response="Original response",
+            status="success",
+        )
+        if has_cached_diagnosis
+        else None
+    )
+    original_values = (
+        {column.name: getattr(stored, column.name) for column in stored.__table__.columns} if stored else None
+    )
+    mocker.patch.object(diagnosis_service, "is_ai_diagnosis_enabled", autospec=True, return_value=True)
+    mocker.patch.object(
+        diagnosis_service, "get_task_instance_ai_diagnosis", autospec=True, return_value=stored
+    )
+    mocker.patch.object(diagnosis_service, "_get_task_instance_attempt", autospec=True, return_value=ti)
+    mocker.patch.object(diagnosis_service, "_attach_task_to_ti", autospec=True)
+    mocker.patch.object(diagnosis_service, "_read_log_lines", autospec=True, return_value=["Task killed!"])
+    mocker.patch.object(diagnosis_service, "_read_audit_log_lines", autospec=True, return_value=[])
+    mocker.patch.object(diagnosis_service, "_call_llm_proxy", autospec=True, return_value=response)
+
+    with pytest.raises(AIDiagnosisLLMProxyError, match="LLM did not return diagnosis content"):
+        diagnose_task_instance(**identity, dag_bag=None, session=session, force_refresh=True)
+
+    if stored is not None:
+        assert {
+            column.name: getattr(stored, column.name) for column in stored.__table__.columns
+        } == original_values
+    session.add.assert_not_called()
+    session.flush.assert_not_called()
 
 
 def test_ai_diagnosis_system_prompt_allows_iceberg_schema_lookup_with_mcp_server():

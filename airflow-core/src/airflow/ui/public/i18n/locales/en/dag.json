@@ -15,6 +15,7 @@
     "logLines": "{{count}} original log lines",
     "noItems": "The model did not return structured diagnosis items.",
     "run": "AI Diagnostics",
+    "regenerate": "Regenerate diagnosis",
     "summary": "Summary",
     "title": "AI Diagnostics",
     "completedRayOnly": "AI analysis is available for completed task instances with Ray data.",

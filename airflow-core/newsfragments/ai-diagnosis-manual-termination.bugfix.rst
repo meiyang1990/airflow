@@ -1,0 +1,1 @@
+Include manual task state changes in AI diagnosis evidence, apply audit log limits after attempt filtering, allow regenerating cached diagnoses while preserving them on empty model replies, and show missing Ray Dashboard data as an informational message.
