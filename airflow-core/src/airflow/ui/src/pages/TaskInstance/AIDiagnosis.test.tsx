@@ -16,6 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+/* eslint-disable max-lines */
 import "@testing-library/jest-dom";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import axios from "axios";
@@ -31,6 +32,8 @@ vi.mock("axios");
 vi.mock("openapi/queries");
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
+    // The translation library exposes this property as t.
+    // eslint-disable-next-line id-length
     t: (key: string, options?: { count?: number; message?: string }) => {
       const translations: Record<string, string> = {
         "aiDiagnosis.cached": "已缓存",
@@ -41,6 +44,7 @@ vi.mock("react-i18next", () => ({
         "aiDiagnosis.columns.suggestion": "修复建议",
         "aiDiagnosis.completedRayOnly": "仅已完成且具有 Ray 数据的任务实例支持 AI 分析。",
         "aiDiagnosis.emptyDescription": "点击 AI 诊断，根据失败日志生成原因分析。",
+        "aiDiagnosis.error": `失败原因分析失败：${options?.message}`,
         "aiDiagnosis.loading": "正在分析任务日志...",
         "aiDiagnosis.logLines": `原始日志 ${options?.count} 行`,
         "aiDiagnosis.resourceAnalysis.advisory": "配置建议仅供参考，不会自动执行。",
@@ -51,7 +55,9 @@ vi.mock("react-i18next", () => ({
         "aiDiagnosis.resourceAnalysis.columns.recommendation": "配置建议",
         "aiDiagnosis.resourceAnalysis.columns.resource": "资源",
         "aiDiagnosis.resourceAnalysis.columns.worker": "Worker",
+        "aiDiagnosis.resourceAnalysis.error": `资源分析失败：${options?.message}`,
         "aiDiagnosis.resourceAnalysis.insufficientData": "Ray 资源证据不足，无法给出容量建议。",
+        "aiDiagnosis.resourceAnalysis.loading": "正在分析资源使用率和配置合理性…",
         "aiDiagnosis.resourceAnalysis.summary": "Ray 集群资源使用情况分析",
         "aiDiagnosis.resourceAnalysis.unavailable": "此任务尝试没有可用的 Ray Dashboard 数据。",
         "aiDiagnosis.run": "AI诊断",
@@ -73,9 +79,67 @@ vi.mock("react-router-dom", async () => {
   };
 });
 
+const diagnosis = {
+  cached: false,
+  items: [
+    {
+      category: "root cause",
+      confidence: "high",
+      evidence: "Connection timed out",
+      finding: "Database timeout",
+      suggestion: "Inspect the connection.",
+    },
+  ],
+  log_line_count: 423,
+  summary: "The task failed while connecting to the database.",
+};
+
+const resourceAnalysis = {
+  cached: false,
+  items: [
+    {
+      allocation_concern: "Memory is constrained",
+      confidence: "medium",
+      data_quality: "complete",
+      evidence_ids: ["e-2"],
+      observation: "Worker memory is 90% used",
+      recommendation: "Increase worker memory allocation.",
+      resource: "memory",
+      scope: "worker-1",
+    },
+  ],
+  summary: "Worker memory pressure was observed.",
+};
+
+const baseUrl = "/api/v2/dags/test-dag/dagRuns/test-run/taskInstances/test-task/-1";
+const mockRequests = () => {
+  vi.mocked(axios.get).mockImplementation((url) => {
+    if (url.endsWith("/latest")) {
+      return Promise.reject({ response: { status: 404 } });
+    }
+
+    return Promise.resolve({ data: url.endsWith("/aiResourceAnalysis") ? resourceAnalysis : diagnosis });
+  });
+};
+
+const setTaskState = (state: string) => {
+  vi.mocked(queries.useTaskInstanceServiceGetMappedTaskInstance).mockReturnValue({
+    data: {
+      dag_id: "test-dag",
+      dag_run_id: "test-run",
+      map_index: -1,
+      state,
+      task_id: "test-task",
+      try_number: 2,
+    },
+  } as unknown as ReturnType<typeof queries.useTaskInstanceServiceGetMappedTaskInstance>);
+};
+
 describe("AIDiagnosis", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    vi.mocked(axios.isAxiosError).mockReturnValue(true);
+    mockRequests();
     vi.mocked(useParams).mockReturnValue({
       dagId: "test-dag",
       mapIndex: "-1",
@@ -110,82 +174,114 @@ describe("AIDiagnosis", () => {
     } as unknown as ReturnType<typeof queries.useDagRunServiceGetDagRuns>);
   });
 
-  it("requests and renders an AI diagnosis for failed task instances", async () => {
-    vi.mocked(axios.get)
-      .mockRejectedValueOnce({ response: { status: 404 } })
-      .mockResolvedValueOnce({
-        data: {
-          cached: false,
-          created_at: "2026-09-23T08:00:00Z",
-          dag_id: "test-dag",
-          items: [
-            {
-              category: "root cause",
-              confidence: "high",
-              evidence: "Connection timed out",
-              finding: "Database timeout",
-              suggestion: "Increase timeout or inspect network.",
-            },
-          ],
-          log_line_count: 423,
-          map_index: -1,
-          model: "diagnosis-model",
-          provider: "mcpserver",
-          resource_analysis: {
-            cached: false,
-            items: [
-              {
-                allocation_concern: "Memory is constrained",
-                confidence: "medium",
-                data_quality: "complete",
-                evidence_ids: ["e-2"],
-                observation: "Worker memory is 90% used",
-                recommendation: "Increase worker memory allocation.",
-                resource: "memory",
-                scope: "worker-1",
-              },
-            ],
-            summary: "Worker memory pressure was observed.",
-          },
-          run_id: "test-run",
-          state: "failed",
-          summary: "The task failed while connecting to the database.",
-          task_id: "test-task",
-          try_number: 2,
-          updated_at: "2026-09-23T08:00:00Z",
-        },
-      });
-
+  it("requests failed-task resource analysis and failure diagnosis through separate endpoints", async () => {
     render(<AIDiagnosis />, { wrapper: Wrapper });
-
     fireEvent.click(await screen.findByRole("button", { name: /AI诊断/u }));
 
-    await waitFor(() =>
-      expect(vi.mocked(axios.get)).toHaveBeenCalledWith(
-        "/api/v2/dags/test-dag/dagRuns/test-run/taskInstances/test-task/-1/aiDiagnosis/latest",
-      ),
-    );
-    await waitFor(() =>
-      expect(vi.mocked(axios.get)).toHaveBeenCalledWith(
-        "/api/v2/dags/test-dag/dagRuns/test-run/taskInstances/test-task/-1/aiDiagnosis",
-        { params: { try_number: 2 } },
-      ),
-    );
-    expect(await screen.findByText("The task failed while connecting to the database.")).toBeInTheDocument();
+    expect(await screen.findByText(diagnosis.summary)).toBeInTheDocument();
+    expect(await screen.findByText(resourceAnalysis.summary)).toBeInTheDocument();
     expect(screen.getByText("Database timeout")).toBeInTheDocument();
-    expect(screen.getByText("Connection timed out")).toBeInTheDocument();
-    expect(screen.getByText("Increase timeout or inspect network.")).toBeInTheDocument();
-    expect(screen.getByText("原始日志 423 行")).toBeInTheDocument();
-    expect(screen.getByText("Worker memory pressure was observed.")).toBeInTheDocument();
     expect(screen.getByText("Increase worker memory allocation.")).toBeInTheDocument();
+    expect(axios.get).toHaveBeenCalledWith(`${baseUrl}/aiDiagnosis`, { params: { try_number: 2 } });
+    expect(axios.get).toHaveBeenCalledWith(`${baseUrl}/aiResourceAnalysis`, { params: { try_number: 2 } });
   });
 
-  it("renders existing diagnosis history and hides the diagnosis button", async () => {
+  it("renders the failure diagnosis while the independent resource request is still pending", async () => {
+    let resolveResource!: (value: { data: typeof resourceAnalysis }) => void;
+    const pendingResource = new Promise<{ data: typeof resourceAnalysis }>((resolve) => {
+      resolveResource = resolve;
+    });
+
+    vi.mocked(axios.get).mockImplementation((url) => {
+      if (url.endsWith("/latest")) {
+        return Promise.reject({ response: { status: 404 } });
+      }
+
+      return url.endsWith("/aiResourceAnalysis") ? pendingResource : Promise.resolve({ data: diagnosis });
+    });
+    render(<AIDiagnosis />, { wrapper: Wrapper });
+    fireEvent.click(await screen.findByRole("button", { name: /AI诊断/u }));
+
+    expect(await screen.findByText(diagnosis.summary)).toBeInTheDocument();
+    expect(screen.getByText("正在分析资源使用率和配置合理性…")).toBeInTheDocument();
+    expect(screen.queryByText(resourceAnalysis.summary)).not.toBeInTheDocument();
+    resolveResource({ data: resourceAnalysis });
+    expect(await screen.findByText(resourceAnalysis.summary)).toBeInTheDocument();
+  });
+
+  it("only requests resource analysis for successful tasks", async () => {
+    setTaskState("success");
+    render(<AIDiagnosis />, { wrapper: Wrapper });
+    fireEvent.click(await screen.findByRole("button", { name: /AI诊断/u }));
+
+    expect(await screen.findByText(resourceAnalysis.summary)).toBeInTheDocument();
+    expect(screen.queryByText("诊断摘要")).not.toBeInTheDocument();
+    expect(axios.get).toHaveBeenCalledExactlyOnceWith(`${baseUrl}/aiResourceAnalysis`, {
+      params: { try_number: 2 },
+    });
+  });
+
+  it("keeps the failure diagnosis when resource analysis fails and retries only resources", async () => {
+    vi.mocked(axios.get).mockImplementation((url) => {
+      if (url.endsWith("/latest")) {
+        return Promise.reject({ response: { status: 404 } });
+      }
+      if (url.endsWith("/aiResourceAnalysis")) {
+        return Promise.reject(new Error("Ray payload was malformed"));
+      }
+
+      return Promise.resolve({ data: diagnosis });
+    });
+    render(<AIDiagnosis />, { wrapper: Wrapper });
+    fireEvent.click(await screen.findByRole("button", { name: /AI诊断/u }));
+
+    expect(await screen.findByText(diagnosis.summary)).toBeInTheDocument();
+    expect(await screen.findByText(/Ray payload was malformed/u)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: /AI诊断/u })).toBeEnabled());
+    vi.mocked(axios.get).mockClear();
+    mockRequests();
+    fireEvent.click(screen.getByRole("button", { name: /AI诊断/u }));
+    expect(await screen.findByText(resourceAnalysis.summary)).toBeInTheDocument();
+    expect(axios.get).toHaveBeenCalledExactlyOnceWith(`${baseUrl}/aiResourceAnalysis`, {
+      params: { try_number: 2 },
+    });
+  });
+
+  it("keeps resource analysis when failure diagnosis fails", async () => {
+    vi.mocked(axios.get).mockImplementation((url) => {
+      if (url.endsWith("/latest")) {
+        return Promise.reject({ response: { status: 404 } });
+      }
+      if (url.endsWith("/aiDiagnosis")) {
+        return Promise.reject(new Error("Log service unavailable"));
+      }
+
+      return Promise.resolve({ data: resourceAnalysis });
+    });
+    render(<AIDiagnosis />, { wrapper: Wrapper });
+    fireEvent.click(await screen.findByRole("button", { name: /AI诊断/u }));
+    expect(await screen.findByText(resourceAnalysis.summary)).toBeInTheDocument();
+    expect(await screen.findByText(/Log service unavailable/u)).toBeInTheDocument();
+  });
+
+  it("loads failure history without blocking a separate resource analysis", async () => {
+    vi.mocked(axios.get).mockImplementation((url) =>
+      Promise.resolve({
+        data: url.endsWith("/latest") ? { ...diagnosis, cached: true } : resourceAnalysis,
+      }),
+    );
+    render(<AIDiagnosis />, { wrapper: Wrapper });
+    expect(await screen.findByText(diagnosis.summary)).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: /AI诊断/u }));
+    expect(await screen.findByText(resourceAnalysis.summary)).toBeInTheDocument();
+    expect(axios.get).not.toHaveBeenCalledWith(`${baseUrl}/aiDiagnosis`, expect.anything());
+  });
+
+  it("preserves category ordering and cache indicators for existing failure history", async () => {
     vi.mocked(axios.get).mockResolvedValue({
       data: {
+        ...diagnosis,
         cached: true,
-        created_at: "2026-09-23T08:00:00Z",
-        dag_id: "test-dag",
         items: [
           {
             category: "风险",
@@ -209,153 +305,49 @@ describe("AIDiagnosis", () => {
             suggestion: "检查输入。",
           },
         ],
-        log_line_count: 120,
-        map_index: -1,
-        model: "diagnosis-model",
-        provider: "mcpserver",
-        run_id: "test-run",
-        state: "failed",
-        summary: "已有历史诊断记录。",
-        task_id: "test-task",
-        try_number: 1,
-        updated_at: "2026-09-23T08:00:00Z",
       },
     });
-
     render(<AIDiagnosis />, { wrapper: Wrapper });
-
-    expect(await screen.findByText("已有历史诊断记录。")).toBeInTheDocument();
-    expect(screen.getByText("字段缺失")).toBeInTheDocument();
+    expect(await screen.findByText("字段缺失")).toBeInTheDocument();
+    expect(screen.getByText("已缓存")).toBeInTheDocument();
     expect(screen.getAllByRole("row").map((row) => row.textContent)).toEqual([
       "类型诊断结论日志证据修复建议置信度",
       "直接原因校验失败Validation error检查输入。高",
       "核心原因字段缺失Missing field补齐字段。高",
       "风险点可能持续失败May retry repeatedly确认上游数据。中",
     ]);
-    expect(screen.queryByRole("button", { name: /AI诊断/u })).not.toBeInTheDocument();
-    expect(vi.mocked(axios.get)).toHaveBeenCalledWith(
-      "/api/v2/dags/test-dag/dagRuns/test-run/taskInstances/test-task/-1/aiDiagnosis/latest",
-    );
   });
 
-  it("requests resource analysis for successful Ray task instances", async () => {
+  it("renders cached insufficient resource data without a failure diagnosis for successful tasks", async () => {
+    setTaskState("success");
     vi.mocked(axios.get).mockResolvedValue({
-      data: {
-        cached: false,
-        dag_id: "test-dag",
-        items: [],
-        map_index: -1,
-        resource_analysis: {
-          cached: false,
-          items: [
-            {
-              allocation_concern: "CPU is idle",
-              confidence: "high",
-              data_quality: "complete",
-              evidence_ids: ["e-1"],
-              observation: "Worker uses 10% CPU",
-              recommendation: "Reduce worker CPU allocation.",
-              resource: "cpu",
-              scope: "worker-1",
-            },
-          ],
-          summary: "Worker CPU is overprovisioned.",
-        },
-        run_id: "test-run",
-        state: "success",
-        task_id: "test-task",
-        try_number: 2,
-      },
+      data: { cached: true, items: [], summary: "Only one worker sample was retained." },
     });
-    vi.mocked(queries.useTaskInstanceServiceGetMappedTaskInstance).mockReturnValue({
-      data: {
-        dag_id: "test-dag",
-        dag_run_id: "test-run",
-        map_index: -1,
-        state: "success",
-        task_id: "test-task",
-        try_number: 2,
-      },
-    } as unknown as ReturnType<typeof queries.useTaskInstanceServiceGetMappedTaskInstance>);
-
-    render(<AIDiagnosis />, { wrapper: Wrapper });
-
-    fireEvent.click(await screen.findByRole("button", { name: /AI诊断/u }));
-
-    expect(await screen.findByText("Ray 集群资源使用情况分析")).toBeInTheDocument();
-    expect(screen.getByText("Worker CPU is overprovisioned.")).toBeInTheDocument();
-    expect(screen.getByText("Reduce worker CPU allocation.")).toBeInTheDocument();
-    expect(screen.queryByText("失败原因摘要")).not.toBeInTheDocument();
-  });
-
-  it("renders independent resource analysis errors without discarding a failed-task diagnosis", async () => {
-    vi.mocked(axios.get)
-      .mockRejectedValueOnce({ response: { status: 404 } })
-      .mockResolvedValueOnce({
-        data: {
-          cached: false,
-          dag_id: "test-dag",
-          items: [
-            {
-              category: "root cause",
-              confidence: "high",
-              evidence: "Connection timed out",
-              finding: "Database timeout",
-              suggestion: "Inspect the connection.",
-            },
-          ],
-          map_index: -1,
-          resource_analysis_error: "Ray payload was malformed",
-          run_id: "test-run",
-          state: "failed",
-          summary: "The task failed while connecting to the database.",
-          task_id: "test-task",
-          try_number: 2,
-        },
-      });
-
     render(<AIDiagnosis />, { wrapper: Wrapper });
     fireEvent.click(await screen.findByRole("button", { name: /AI诊断/u }));
-
-    expect(await screen.findByText("Database timeout")).toBeInTheDocument();
-    expect(screen.getByText(/Ray payload was malformed/u)).toBeInTheDocument();
-  });
-
-  it("renders cached insufficient Ray resource data without a failure diagnosis for successful tasks", async () => {
-    vi.mocked(axios.get).mockResolvedValue({
-      data: {
-        cached: false,
-        dag_id: "test-dag",
-        items: [],
-        map_index: -1,
-        resource_analysis: {
-          cached: true,
-          items: [],
-          summary: "Only one worker sample was retained.",
-        },
-        run_id: "test-run",
-        state: "success",
-        task_id: "test-task",
-        try_number: 2,
-      },
-    });
-    vi.mocked(queries.useTaskInstanceServiceGetMappedTaskInstance).mockReturnValue({
-      data: {
-        dag_id: "test-dag",
-        dag_run_id: "test-run",
-        map_index: -1,
-        state: "success",
-        task_id: "test-task",
-        try_number: 2,
-      },
-    } as unknown as ReturnType<typeof queries.useTaskInstanceServiceGetMappedTaskInstance>);
-
-    render(<AIDiagnosis />, { wrapper: Wrapper });
-    fireEvent.click(await screen.findByRole("button", { name: /AI诊断/u }));
-
     expect(await screen.findByText("Only one worker sample was retained.")).toBeInTheDocument();
     expect(screen.getByText("已缓存")).toBeInTheDocument();
     expect(screen.getByText("Ray 资源证据不足，无法给出容量建议。")).toBeInTheDocument();
     expect(screen.queryByText("诊断摘要")).not.toBeInTheDocument();
+  });
+
+  it("keeps resource requests scoped to the selected attempt", async () => {
+    const { rerender } = render(<AIDiagnosis />, { wrapper: Wrapper });
+
+    fireEvent.click(await screen.findByRole("button", { name: /AI诊断/u }));
+    expect(await screen.findByText(resourceAnalysis.summary)).toBeInTheDocument();
+    vi.mocked(useSearchParams).mockReturnValue([new URLSearchParams({ try_number: "1" }), vi.fn()]);
+    rerender(<AIDiagnosis />);
+    fireEvent.click(await screen.findByRole("button", { name: /AI诊断/u }));
+    await waitFor(() =>
+      expect(axios.get).toHaveBeenCalledWith(`${baseUrl}/aiResourceAnalysis`, { params: { try_number: 1 } }),
+    );
+  });
+
+  it("disables analysis for nonterminal tasks", async () => {
+    setTaskState("running");
+    render(<AIDiagnosis />, { wrapper: Wrapper });
+    expect(await screen.findByRole("button", { name: /AI诊断/u })).toBeDisabled();
+    expect(axios.get).not.toHaveBeenCalled();
   });
 });

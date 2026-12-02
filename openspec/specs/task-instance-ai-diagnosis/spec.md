@@ -5,12 +5,13 @@ Provide secure, cached AI diagnosis for failed task attempts and evidence-based 
 ## Requirements
 
 ### Requirement: Failed task instances can request AI diagnosis
-The system SHALL provide an AI analysis endpoint and task instance UI action for failed task instances and successful Ray task instances. Failure-cause diagnosis SHALL be generated only for failed task instances; successful task instances can receive only Ray resource analysis when persisted Ray Dashboard data is available.
+The system SHALL provide separate endpoints for failure-cause diagnosis (`aiDiagnosis`) and Ray resource analysis (`aiResourceAnalysis`). Failure-cause diagnosis SHALL be generated only for failed task instances and SHALL NOT invoke resource analysis. The UI SHALL request resource analysis independently for eligible successful or failed Ray task attempts.
 
 #### Scenario: Failed task diagnosis is requested
 - **WHEN** a user with task log access requests AI analysis for a failed task instance try
 - **THEN** the system returns a failure-diagnosis result for that task instance try
-- **AND** the system returns Ray resource analysis when persisted Ray Dashboard data is available
+- **AND** the UI requests Ray resource analysis through a separate endpoint when persisted Ray Dashboard data is available
+- **AND** either request can complete or fail without blocking the other result
 
 #### Scenario: Successful Ray task analysis is requested
 - **WHEN** a user with task-instance and Ray Dashboard access requests AI analysis for a successful task instance try that has persisted Ray Dashboard data

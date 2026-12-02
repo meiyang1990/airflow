@@ -70,8 +70,6 @@ type AIDiagnosisResponse = {
   request_id?: string | null;
   run_id: string;
   state?: string | null;
-  resource_analysis?: AIResourceAnalysis | null;
-  resource_analysis_error?: string | null;
   summary?: string | null;
   task_id: string;
   try_number: number;
@@ -145,6 +143,28 @@ const getAIDiagnosis = async ({
     )
     .then((response) => response.data);
 
+const getAIResourceAnalysis = async ({
+  dagId,
+  mapIndex,
+  runId,
+  taskId,
+  tryNumber,
+}: {
+  dagId: string;
+  mapIndex: number;
+  runId: string;
+  taskId: string;
+  tryNumber: number;
+}) =>
+  axios
+    .get<AIResourceAnalysis>(
+      `${OpenAPI.BASE}/api/v2/dags/${encodeURIComponent(dagId)}/dagRuns/${encodeURIComponent(
+        runId,
+      )}/taskInstances/${encodeURIComponent(taskId)}/${mapIndex}/aiResourceAnalysis`,
+      { params: { try_number: tryNumber } },
+    )
+    .then((response) => response.data);
+
 const getLatestAIDiagnosis = async ({
   dagId,
   mapIndex,
@@ -165,7 +185,9 @@ const getLatestAIDiagnosis = async ({
     .then((response) => response.data)
     .catch((error: unknown) => {
       if (axios.isAxiosError(error) && error.response?.status === 404) {
-        return undefined;
+        // React Query requires a defined result when no history exists.
+        // eslint-disable-next-line unicorn/no-null
+        return null;
       }
 
       throw error;
@@ -235,6 +257,21 @@ export const AIDiagnosis = () => {
     retry: false,
   });
 
+  const resourceAnalysisQuery = useQuery({
+    enabled: false,
+    queryFn: () =>
+      getAIResourceAnalysis({
+        dagId,
+        mapIndex: parsedMapIndex,
+        runId,
+        taskId,
+        tryNumber: tryNumber ?? 1,
+      }),
+    queryKey: ["task-instance-ai-resource-analysis", dagId, runId, taskId, parsedMapIndex, tryNumber],
+    refetchOnWindowFocus: false,
+    retry: false,
+  });
+
   const aiDiagnosisHistoryQuery = useQuery({
     enabled: isFailed && dagId !== "" && runId !== "" && taskId !== "" && !isNaN(parsedMapIndex),
     queryFn: () =>
@@ -249,7 +286,9 @@ export const AIDiagnosis = () => {
     retry: false,
   });
 
-  const diagnosis = aiDiagnosisQuery.data ?? aiDiagnosisHistoryQuery.data;
+  const diagnosis = aiDiagnosisQuery.data ?? aiDiagnosisHistoryQuery.data ?? undefined;
+  const resourceAnalysis = resourceAnalysisQuery.data;
+  const isAnalyzing = aiDiagnosisQuery.isFetching || resourceAnalysisQuery.isFetching;
   const rows = useMemo(
     () =>
       [...(diagnosis?.items ?? [])].sort(
@@ -278,17 +317,23 @@ export const AIDiagnosis = () => {
           {diagnosis?.cached === true ? (
             <Badge colorPalette="blue">{translate("aiDiagnosis.cached")}</Badge>
           ) : undefined}
-          {diagnosis === undefined && !aiDiagnosisHistoryQuery.isFetching ? (
+          {(resourceAnalysis === undefined || (isFailed && diagnosis === undefined)) &&
+          !aiDiagnosisHistoryQuery.isFetching ? (
             <Button
               colorPalette="brand"
-              disabled={!canDiagnose || aiDiagnosisQuery.isFetching}
+              disabled={!canDiagnose || isAnalyzing}
               onClick={() => {
                 setHasRequestedDiagnosis(true);
-                void aiDiagnosisQuery.refetch();
+                if (resourceAnalysis === undefined) {
+                  void resourceAnalysisQuery.refetch();
+                }
+                if (isFailed && diagnosis === undefined) {
+                  void aiDiagnosisQuery.refetch();
+                }
               }}
               size="sm"
             >
-              {aiDiagnosisQuery.isFetching ? <Spinner size="xs" /> : <FiCpu />}
+              {isAnalyzing ? <Spinner size="xs" /> : <FiCpu />}
               {translate("aiDiagnosis.run")}
             </Button>
           ) : undefined}
@@ -308,12 +353,20 @@ export const AIDiagnosis = () => {
         </Alert>
       ) : undefined}
 
-      {diagnosis?.resource_analysis_error === undefined ||
-      diagnosis.resource_analysis_error === null ? undefined : (
-        <Alert status="warning">
-          {translate("aiDiagnosis.resourceAnalysis.unavailable")} {diagnosis.resource_analysis_error}
+      {resourceAnalysisQuery.isError ? (
+        <Alert status="error">
+          {translate("aiDiagnosis.resourceAnalysis.error", {
+            message: getErrorMessage(resourceAnalysisQuery.error),
+          })}
         </Alert>
-      )}
+      ) : undefined}
+
+      {resourceAnalysisQuery.isFetching ? (
+        <HStack color="fg.muted" gap={2} p={3}>
+          <Spinner size="sm" />
+          <Text>{translate("aiDiagnosis.resourceAnalysis.loading")}</Text>
+        </HStack>
+      ) : undefined}
 
       {aiDiagnosisQuery.isFetching || aiDiagnosisHistoryQuery.isFetching ? (
         <HStack color="fg.muted" gap={2} p={3}>
@@ -323,21 +376,22 @@ export const AIDiagnosis = () => {
       ) : undefined}
 
       {diagnosis === undefined &&
+      resourceAnalysis === undefined &&
       !aiDiagnosisHistoryQuery.isFetching &&
       !hasRequestedDiagnosis &&
       isCompletedRayAnalysisState ? (
         <Text color="fg.muted">{translate("aiDiagnosis.emptyDescription")}</Text>
       ) : undefined}
 
-      {diagnosis === undefined ? undefined : (
+      {diagnosis === undefined && resourceAnalysis === undefined ? undefined : (
         <VStack align="stretch" gap={4}>
-          {diagnosis.summary === undefined || diagnosis.summary === null ? undefined : (
+          {diagnosis?.summary === undefined || diagnosis.summary === null ? undefined : (
             <>
               <Box borderColor="border" borderWidth={1} p={3}>
                 <HStack justify="space-between" mb={2}>
                   <Heading size="sm">{translate("aiDiagnosis.summary")}</Heading>
                   <Text color="fg.muted" fontSize="sm">
-                    {translate("aiDiagnosis.logLines", { count: diagnosis.log_line_count })}
+                    {translate("aiDiagnosis.logLines", { count: diagnosis.log_line_count ?? undefined })}
                   </Text>
                 </HStack>
                 <Text>{diagnosis.summary}</Text>
@@ -374,16 +428,16 @@ export const AIDiagnosis = () => {
               </Box>
             </>
           )}
-          {diagnosis.resource_analysis === undefined || diagnosis.resource_analysis === null ? undefined : (
+          {resourceAnalysis === undefined ? undefined : (
             <>
               <Box borderColor="border" borderWidth={1} p={3}>
                 <HStack justify="space-between" mb={2}>
                   <Heading size="sm">{translate("aiDiagnosis.resourceAnalysis.summary")}</Heading>
-                  {diagnosis.resource_analysis.cached ? (
+                  {resourceAnalysis.cached ? (
                     <Badge colorPalette="blue">{translate("aiDiagnosis.cached")}</Badge>
                   ) : undefined}
                 </HStack>
-                <Text>{diagnosis.resource_analysis.summary}</Text>
+                <Text>{resourceAnalysis.summary}</Text>
                 <Text color="fg.muted" fontSize="sm" mt={2}>
                   {translate("aiDiagnosis.resourceAnalysis.advisory")}
                 </Text>
@@ -416,7 +470,7 @@ export const AIDiagnosis = () => {
                     </Table.Row>
                   </Table.Header>
                   <Table.Body>
-                    {diagnosis.resource_analysis.items.length === 0 ? (
+                    {resourceAnalysis.items.length === 0 ? (
                       <Table.Row>
                         <Table.Cell colSpan={7}>
                           <Text color="fg.muted">
@@ -425,7 +479,7 @@ export const AIDiagnosis = () => {
                         </Table.Cell>
                       </Table.Row>
                     ) : (
-                      diagnosis.resource_analysis.items.map((item) => (
+                      resourceAnalysis.items.map((item) => (
                         <Table.Row key={`${item.scope}-${item.resource}-${item.observation}`}>
                           <Table.Cell>{item.scope}</Table.Cell>
                           <Table.Cell>{item.resource}</Table.Cell>

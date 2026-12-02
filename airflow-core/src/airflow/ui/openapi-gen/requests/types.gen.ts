@@ -1555,8 +1555,6 @@ export type TaskInstanceAIDiagnosisResponse = {
     items?: Array<TaskInstanceAIDiagnosisItem>;
     created_at?: string | null;
     updated_at?: string | null;
-    resource_analysis?: TaskInstanceAIResourceAnalysisResponse | null;
-    resource_analysis_error?: string | null;
 };
 
 /**
@@ -2185,9 +2183,6 @@ export type EdgeResponse = {
     is_source_asset?: boolean | null;
 };
 
-/**
- * Define a menu item that can be added to the menu by auth managers or plugins.
- */
 export type ExtraMenuItem = {
     text: string;
     href: string;
@@ -3335,6 +3330,16 @@ export type GetRayDashboardMetricSamplesData = {
 };
 
 export type GetRayDashboardMetricSamplesResponse = RayDashboardMetricSampleCollectionResponse;
+
+export type GetTaskInstanceAiResourceAnalysisData = {
+    dagId: string;
+    dagRunId: string;
+    mapIndex: number;
+    taskId: string;
+    tryNumber: number;
+};
+
+export type GetTaskInstanceAiResourceAnalysisResponse = TaskInstanceAIResourceAnalysisResponse;
 
 export type GetTaskInstanceAiDiagnosisData = {
     dagId: string;
@@ -5148,6 +5153,10 @@ export type $OpenApiTs = {
                  */
                 404: HTTPExceptionResponse;
                 /**
+                 * Conflict
+                 */
+                409: HTTPExceptionResponse;
+                /**
                  * Validation Error
                  */
                 422: HTTPValidationError;
@@ -6039,6 +6048,41 @@ export type $OpenApiTs = {
                  * Validation Error
                  */
                 422: HTTPValidationError;
+            };
+        };
+    };
+    '/api/v2/dags/{dag_id}/dagRuns/{dag_run_id}/taskInstances/{task_id}/{map_index}/aiResourceAnalysis': {
+        get: {
+            req: GetTaskInstanceAiResourceAnalysisData;
+            res: {
+                /**
+                 * Successful Response
+                 */
+                200: TaskInstanceAIResourceAnalysisResponse;
+                /**
+                 * Bad Request
+                 */
+                400: HTTPExceptionResponse;
+                /**
+                 * Unauthorized
+                 */
+                401: HTTPExceptionResponse;
+                /**
+                 * Forbidden
+                 */
+                403: HTTPExceptionResponse;
+                /**
+                 * Not Found
+                 */
+                404: HTTPExceptionResponse;
+                /**
+                 * Validation Error
+                 */
+                422: HTTPValidationError;
+                /**
+                 * Bad Gateway
+                 */
+                502: HTTPExceptionResponse;
             };
         };
     };

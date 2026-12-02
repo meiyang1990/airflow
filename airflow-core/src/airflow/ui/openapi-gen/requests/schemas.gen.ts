@@ -6077,27 +6077,6 @@ export const $TaskInstanceAIDiagnosisResponse = {
                 }
             ],
             title: 'Updated At'
-        },
-        resource_analysis: {
-            anyOf: [
-                {
-                    '$ref': '#/components/schemas/TaskInstanceAIResourceAnalysisResponse'
-                },
-                {
-                    type: 'null'
-                }
-            ]
-        },
-        resource_analysis_error: {
-            anyOf: [
-                {
-                    type: 'string'
-                },
-                {
-                    type: 'null'
-                }
-            ],
-            title: 'Resource Analysis Error'
         }
     },
     type: 'object',
@@ -9047,8 +9026,7 @@ export const $ExtraMenuItem = {
     },
     type: 'object',
     required: ['text', 'href'],
-    title: 'ExtraMenuItem',
-    description: 'Define a menu item that can be added to the menu by auth managers or plugins.'
+    title: 'ExtraMenuItem'
 } as const;
 
 export const $GanttResponse = {

@@ -8,8 +8,8 @@
       "finding": "Finding",
       "suggestion": "Suggestion"
     },
-    "emptyDescription": "Run AI diagnostics to analyze the failed task logs.",
-    "error": "AI diagnostics failed: {{message}}",
+    "emptyDescription": "Click AI diagnosis to analyze Ray resources and, for failed tasks, the failure cause.",
+    "error": "Failure diagnosis failed: {{message}}",
     "failedOnly": "AI diagnostics are only available for failed task instances.",
     "loading": "Analyzing task logs...",
     "logLines": "{{count}} original log lines",
@@ -29,7 +29,9 @@
         "resource": "Resource",
         "worker": "Worker"
       },
+      "error": "Resource analysis failed: {{message}}",
       "insufficientData": "Insufficient Ray resource evidence for a sizing recommendation.",
+      "loading": "Analyzing resource utilization and configuration...",
       "summary": "Ray Resource Analysis",
       "unavailable": "Ray Dashboard data is unavailable for this task attempt."
     }

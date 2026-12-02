@@ -1018,8 +1018,27 @@ export const useTaskInstanceServiceGetRayDashboardMetricSamples = <TData = Commo
   tryNumber: number;
 }, queryKey?: TQueryKey, options?: Omit<UseQueryOptions<TData, TError>, "queryKey" | "queryFn">) => useQuery<TData, TError>({ queryKey: Common.UseTaskInstanceServiceGetRayDashboardMetricSamplesKeyFn({ actorName, dagId, dagRunId, endDate, limit, mapIndex, metricName, nodeType, offset, podIp, startDate, state, taskId, tryNumber }, queryKey), queryFn: () => TaskInstanceService.getRayDashboardMetricSamples({ actorName, dagId, dagRunId, endDate, limit, mapIndex, metricName, nodeType, offset, podIp, startDate, state, taskId, tryNumber }) as TData, ...options });
 /**
+* Get Task Instance Ai Resource Analysis
+* Analyze Ray resource utilization and configuration for a completed task attempt.
+* @param data The data for the request.
+* @param data.dagId
+* @param data.dagRunId
+* @param data.taskId
+* @param data.mapIndex
+* @param data.tryNumber
+* @returns TaskInstanceAIResourceAnalysisResponse Successful Response
+* @throws ApiError
+*/
+export const useTaskInstanceServiceGetTaskInstanceAiResourceAnalysis = <TData = Common.TaskInstanceServiceGetTaskInstanceAiResourceAnalysisDefaultResponse, TError = unknown, TQueryKey extends Array<unknown> = unknown[]>({ dagId, dagRunId, mapIndex, taskId, tryNumber }: {
+  dagId: string;
+  dagRunId: string;
+  mapIndex: number;
+  taskId: string;
+  tryNumber: number;
+}, queryKey?: TQueryKey, options?: Omit<UseQueryOptions<TData, TError>, "queryKey" | "queryFn">) => useQuery<TData, TError>({ queryKey: Common.UseTaskInstanceServiceGetTaskInstanceAiResourceAnalysisKeyFn({ dagId, dagRunId, mapIndex, taskId, tryNumber }, queryKey), queryFn: () => TaskInstanceService.getTaskInstanceAiResourceAnalysis({ dagId, dagRunId, mapIndex, taskId, tryNumber }) as TData, ...options });
+/**
 * Get Task Instance Ai Diagnosis
-* Get AI diagnosis and/or Ray resource analysis for a completed task attempt.
+* Diagnose the failure cause of a failed task attempt.
 * @param data The data for the request.
 * @param data.dagId
 * @param data.dagRunId

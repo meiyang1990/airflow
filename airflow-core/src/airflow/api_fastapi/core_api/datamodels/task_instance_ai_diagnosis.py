@@ -81,5 +81,3 @@ class TaskInstanceAIDiagnosisResponse(BaseModel):
     items: list[TaskInstanceAIDiagnosisItem] = Field(default_factory=list)
     created_at: datetime | None = None
     updated_at: datetime | None = None
-    resource_analysis: TaskInstanceAIResourceAnalysisResponse | None = None
-    resource_analysis_error: str | None = None

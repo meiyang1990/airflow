@@ -30,11 +30,8 @@ from sqlalchemy.orm import joinedload
 
 from airflow.api_fastapi.core_api.services.public.task_instance_ai_diagnosis import (
     AIDiagnosisDisabledError,
-    _attach_task_to_ti,
     _call_llm_proxy,
     _load_json_object,
-    _read_log_lines,
-    extract_diagnosis_log_excerpt,
     is_ai_diagnosis_enabled,
 )
 from airflow.configuration import conf
@@ -48,7 +45,7 @@ from airflow.models.taskinstance import TaskInstance
 from airflow.models.taskinstancehistory import TaskInstanceHistory
 from airflow.utils.state import TaskInstanceState
 
-RAY_RESOURCE_ANALYSIS_SCHEMA_VERSION = "1"
+RAY_RESOURCE_ANALYSIS_SCHEMA_VERSION = "2"
 RAY_RESOURCE_ANALYSIS_MAX_SAMPLES = 500
 RAY_RESOURCE_ANALYSIS_METRICS = frozenset(
     {
@@ -68,10 +65,17 @@ RAY_RESOURCE_ANALYSIS_MEMORY_METRICS = frozenset(
 RAY_RESOURCE_ANALYSIS_SYSTEM_PROMPT = (
     "你是 Ray 集群资源分析助手。只能根据提供的规范化 Ray 指标和证据 ID 作出结论，"
     "不得推断缺失数据或杜撰资源值。请严格返回 JSON："
-    '{"summary":"总结", "items":[{"scope":"worker 标识或 cluster", "resource":"cpu|memory", '
+    '{"summary":"总结", "items":[{"scope":"worker 标识或 cluster", "resource":"cpu", '
     '"observation":"观察", "allocation_concern":"分配问题", "evidence_ids":["e-1"], '
     '"recommendation":"建议的单 worker CPU 或 memory 配置；若证据不足则明确说明", '
-    '"confidence":"高|中|低", "data_quality":"complete|insufficient"}]}'
+    '"confidence":"低", "data_quality":"insufficient"}]}'
+    "每个 item 只分析一种资源，resource 必须为 cpu 或 memory；"
+    "data_quality 必须为 complete 或 insufficient，不得将多个枚举值拼接为一个字符串。"
+    "所有文本字段必须为非空字符串；没有分配问题时 allocation_concern 写明未发现问题，"
+    "无法给出配置建议时 recommendation 写明证据不足。"
+    "evidence_ids 必须为字符串数组，只能引用输入 evidence 中的 id；"
+    "没有可引用的证据时返回空数组 []，并将 data_quality 设为 insufficient，"
+    "不得编造证据或给出数值配置建议。"
 )
 
 
@@ -99,7 +103,6 @@ def analyze_task_instance_resources(
     map_index: int,
     try_number: int,
     session,
-    dag_bag=None,
 ) -> tuple[TaskInstanceAIResourceAnalysis, bool]:
     """Return a cached or newly generated Ray resource analysis for a terminal task attempt."""
     if not is_ai_diagnosis_enabled():
@@ -146,25 +149,12 @@ def analyze_task_instance_resources(
     if cached is not None:
         return cached, True
 
-    failure_log_excerpt: list[str] | None = None
-    if ti.state == TaskInstanceState.FAILED:
-        if dag_bag is None:
-            raise ValueError("dag_bag is required for failed task resource analysis")
-        _attach_task_to_ti(ti, dag_bag=dag_bag, session=session)
-        log_lines = _read_log_lines(ti, try_number=try_number)
-        failure_log_excerpt = extract_diagnosis_log_excerpt(
-            log_lines,
-            context_start_line=conf.getint("ai_diagnosis", "log_context_start_line", fallback=18),
-            context_end_line=conf.getint("ai_diagnosis", "log_context_end_line", fallback=140),
-            tail_lines=conf.getint("ai_diagnosis", "log_tail_lines", fallback=300),
-        )
-
     response = _call_llm_proxy(
         messages=[
             {"role": "system", "content": RAY_RESOURCE_ANALYSIS_SYSTEM_PROMPT},
             {
                 "role": "user",
-                "content": _build_resource_analysis_prompt(payload, failure_log_excerpt=failure_log_excerpt),
+                "content": _build_resource_analysis_prompt(payload),
             },
         ]
     )
@@ -331,16 +321,12 @@ def _get_task_instance_attempt(
     )
 
 
-def _build_resource_analysis_prompt(
-    payload: dict[str, Any], *, failure_log_excerpt: Sequence[str] | None = None
-) -> str:
+def _build_resource_analysis_prompt(payload: dict[str, Any]) -> str:
     prompt = [
         "请分析下列 Ray worker 的 CPU 和 memory 资源使用情况。",
         "仅引用 evidence 中的 id；数据不足时 data_quality 必须为 insufficient，且不得给出数值配置建议。",
         "配置建议只可作为建议，不能执行任何配置变更。",
     ]
-    if failure_log_excerpt is not None:
-        prompt.extend(["", "失败任务日志摘录:", "```text", *failure_log_excerpt, "```"])
     prompt.extend(
         [
             "",
@@ -367,33 +353,46 @@ def _parse_resource_analysis_content(
         raise AIResourceAnalysisResponseError("LLM returned an invalid Ray resource analysis response")
     if not parsed["summary"].strip() or not all(isinstance(item, dict) for item in parsed["items"]):
         raise AIResourceAnalysisResponseError("LLM returned incomplete Ray resource analysis content")
-    return parsed["summary"], [
-        _normalize_resource_item(item, valid_evidence_ids=valid_evidence_ids) for item in parsed["items"]
-    ]
+    items = []
+    for index, item in enumerate(parsed["items"], start=1):
+        try:
+            items.append(_normalize_resource_item(item, valid_evidence_ids=valid_evidence_ids))
+        except AIResourceAnalysisResponseError as error:
+            raise AIResourceAnalysisResponseError(
+                f"LLM returned an invalid Ray resource analysis item {index}: {error}"
+            ) from error
+    return parsed["summary"].strip(), items
 
 
 def _normalize_resource_item(item: dict[str, Any], *, valid_evidence_ids: set[str] | None) -> dict[str, Any]:
     evidence_ids = item.get("evidence_ids")
-    fields = {
-        name: item.get(name)
-        for name in (
-            "scope",
-            "resource",
-            "observation",
-            "allocation_concern",
-            "recommendation",
-            "confidence",
-            "data_quality",
-        )
-    }
-    if (
-        not all(isinstance(value, str) and value.strip() for value in fields.values())
-        or fields["resource"] not in {"cpu", "memory"}
-        or fields["data_quality"] not in {"complete", "insufficient"}
-        or not isinstance(evidence_ids, list)
-        or not evidence_ids
-        or not all(isinstance(value, str) and value for value in evidence_ids)
-        or (valid_evidence_ids is not None and not set(evidence_ids).issubset(valid_evidence_ids))
+    fields = {}
+    for name in (
+        "scope",
+        "resource",
+        "observation",
+        "allocation_concern",
+        "recommendation",
+        "confidence",
+        "data_quality",
     ):
-        raise AIResourceAnalysisResponseError("LLM returned an invalid Ray resource analysis item")
+        value = item.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise AIResourceAnalysisResponseError(f"{name} must be a non-empty string")
+        fields[name] = value.strip()
+    fields["resource"] = fields["resource"].lower()
+    fields["data_quality"] = fields["data_quality"].lower()
+    if fields["resource"] not in {"cpu", "memory"}:
+        raise AIResourceAnalysisResponseError("resource must be cpu or memory")
+    if fields["data_quality"] not in {"complete", "insufficient"}:
+        raise AIResourceAnalysisResponseError("data_quality must be complete or insufficient")
+    if not isinstance(evidence_ids, list) or not all(
+        isinstance(value, str) and value.strip() for value in evidence_ids
+    ):
+        raise AIResourceAnalysisResponseError("evidence_ids must be an array of non-empty strings")
+    evidence_ids = [value.strip() for value in evidence_ids]
+    if not evidence_ids and fields["data_quality"] != "insufficient":
+        raise AIResourceAnalysisResponseError("evidence_ids must not be empty for complete findings")
+    if valid_evidence_ids is not None and not set(evidence_ids).issubset(valid_evidence_ids):
+        raise AIResourceAnalysisResponseError("evidence_ids must reference only supplied evidence")
     return {**fields, "evidence_ids": evidence_ids}

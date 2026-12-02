@@ -1018,8 +1018,27 @@ export const prefetchUseTaskInstanceServiceGetRayDashboardMetricSamples = (query
   tryNumber: number;
 }) => queryClient.prefetchQuery({ queryKey: Common.UseTaskInstanceServiceGetRayDashboardMetricSamplesKeyFn({ actorName, dagId, dagRunId, endDate, limit, mapIndex, metricName, nodeType, offset, podIp, startDate, state, taskId, tryNumber }), queryFn: () => TaskInstanceService.getRayDashboardMetricSamples({ actorName, dagId, dagRunId, endDate, limit, mapIndex, metricName, nodeType, offset, podIp, startDate, state, taskId, tryNumber }) });
 /**
+* Get Task Instance Ai Resource Analysis
+* Analyze Ray resource utilization and configuration for a completed task attempt.
+* @param data The data for the request.
+* @param data.dagId
+* @param data.dagRunId
+* @param data.taskId
+* @param data.mapIndex
+* @param data.tryNumber
+* @returns TaskInstanceAIResourceAnalysisResponse Successful Response
+* @throws ApiError
+*/
+export const prefetchUseTaskInstanceServiceGetTaskInstanceAiResourceAnalysis = (queryClient: QueryClient, { dagId, dagRunId, mapIndex, taskId, tryNumber }: {
+  dagId: string;
+  dagRunId: string;
+  mapIndex: number;
+  taskId: string;
+  tryNumber: number;
+}) => queryClient.prefetchQuery({ queryKey: Common.UseTaskInstanceServiceGetTaskInstanceAiResourceAnalysisKeyFn({ dagId, dagRunId, mapIndex, taskId, tryNumber }), queryFn: () => TaskInstanceService.getTaskInstanceAiResourceAnalysis({ dagId, dagRunId, mapIndex, taskId, tryNumber }) });
+/**
 * Get Task Instance Ai Diagnosis
-* Get AI diagnosis and/or Ray resource analysis for a completed task attempt.
+* Diagnose the failure cause of a failed task attempt.
 * @param data The data for the request.
 * @param data.dagId
 * @param data.dagRunId

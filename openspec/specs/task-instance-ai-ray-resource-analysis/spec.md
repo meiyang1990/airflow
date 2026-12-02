@@ -9,8 +9,9 @@ The system SHALL provide AI Ray resource analysis only for authorized task attem
 
 #### Scenario: Failed Ray task is analyzed
 - **WHEN** an authorized user requests AI analysis for a failed task attempt with persisted Ray Dashboard data
-- **THEN** the system returns a failure-diagnosis section and a Ray resource-analysis section
+- **THEN** the UI requests failure diagnosis and resource analysis through two independent API calls
 - **AND** the UI renders their structured results in two separate tables
+- **AND** each request has its own loading, error, and retry state
 
 #### Scenario: Successful Ray task is analyzed
 - **WHEN** an authorized user requests AI analysis for a successful task attempt with persisted Ray Dashboard data
@@ -23,6 +24,7 @@ The system SHALL provide AI Ray resource analysis only for authorized task attem
 
 ### Requirement: Ray resource analysis uses exact persisted resource evidence
 The system SHALL construct the model input from a bounded, versioned canonical payload derived from the selected attempt's persisted Ray Dashboard resource data.
+Resource analysis SHALL use only this resource payload and SHALL NOT read task failure logs or invoke failure diagnosis.
 
 #### Scenario: Worker CPU and memory data is available
 - **WHEN** persisted Ray data contains recognized worker CPU or memory allocation, capacity, usage, or explicitly reported available values

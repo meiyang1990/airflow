@@ -885,28 +885,8 @@ def _require_task_log_access(*, dag_id: str, user: GetUserDep) -> None:
 
 
 def _ai_diagnosis_response(
-    diagnosis: TaskInstanceAIDiagnosis | None,
-    *,
-    cached: bool,
-    resource_analysis: TaskInstanceAIResourceAnalysis | None = None,
-    resource_analysis_cached: bool = False,
-    resource_analysis_error: str | None = None,
+    diagnosis: TaskInstanceAIDiagnosis, *, cached: bool
 ) -> TaskInstanceAIDiagnosisResponse:
-    if diagnosis is None:
-        if resource_analysis is None:
-            raise ValueError("A diagnosis or resource analysis result is required")
-        return TaskInstanceAIDiagnosisResponse(
-            cached=resource_analysis_cached,
-            dag_id=resource_analysis.dag_id,
-            run_id=resource_analysis.run_id,
-            task_id=resource_analysis.task_id,
-            map_index=resource_analysis.map_index,
-            try_number=resource_analysis.try_number,
-            state=resource_analysis.state,
-            resource_analysis=_ai_resource_analysis_response(
-                resource_analysis, cached=resource_analysis_cached
-            ),
-        )
     return TaskInstanceAIDiagnosisResponse(
         cached=cached,
         dag_id=diagnosis.dag_id,
@@ -924,13 +904,45 @@ def _ai_diagnosis_response(
         items=[TaskInstanceAIDiagnosisItem.model_validate(item) for item in diagnosis.diagnosis_items],
         created_at=diagnosis.created_at,
         updated_at=diagnosis.updated_at,
-        resource_analysis=(
-            _ai_resource_analysis_response(resource_analysis, cached=resource_analysis_cached)
-            if resource_analysis is not None
-            else None
-        ),
-        resource_analysis_error=resource_analysis_error,
     )
+
+
+@task_instances_router.get(
+    task_instances_prefix + "/{task_id}/{map_index}/aiResourceAnalysis",
+    responses=create_openapi_http_exception_doc(
+        [status.HTTP_400_BAD_REQUEST, status.HTTP_404_NOT_FOUND, status.HTTP_502_BAD_GATEWAY]
+    ),
+    dependencies=[Depends(requires_access_dag(method="GET", access_entity=DagAccessEntity.TASK_INSTANCE))],
+)
+def get_task_instance_ai_resource_analysis(
+    dag_id: str,
+    dag_run_id: str,
+    task_id: str,
+    map_index: int,
+    try_number: Annotated[int, Query(ge=1)],
+    session: SessionDep,
+) -> TaskInstanceAIResourceAnalysisResponse:
+    """Analyze Ray resource utilization and configuration for a completed task attempt."""
+    try:
+        analysis, cached = analyze_task_instance_resources(
+            dag_id=dag_id,
+            run_id=dag_run_id,
+            task_id=task_id,
+            map_index=map_index,
+            try_number=try_number,
+            session=session,
+        )
+    except (
+        AIDiagnosisDisabledError,
+        AIResourceAnalysisTaskNotFoundError,
+        AIResourceAnalysisUnavailableError,
+    ) as error:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
+    except AIResourceAnalysisInvalidTaskStateError as error:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(error)) from error
+    except (AIDiagnosisLLMProxyError, AIResourceAnalysisResponseError) as error:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(error)) from error
+    return _ai_resource_analysis_response(analysis, cached=cached)
 
 
 @task_instances_router.get(
@@ -955,7 +967,7 @@ def get_task_instance_ai_diagnosis(
     session: SessionDep,
     user: GetUserDep,
 ) -> TaskInstanceAIDiagnosisResponse:
-    """Get AI diagnosis and/or Ray resource analysis for a completed task attempt."""
+    """Diagnose the failure cause of a failed task attempt."""
     task_state = _get_task_attempt_state(
         dag_id=dag_id,
         run_id=dag_run_id,
@@ -966,53 +978,11 @@ def get_task_instance_ai_diagnosis(
     )
     if task_state is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Task instance attempt not found")
-    if task_state not in {TaskInstanceState.FAILED, TaskInstanceState.SUCCESS}:
+    if task_state != TaskInstanceState.FAILED:
         raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            "AI Ray resource analysis is only available for successful or failed task instances",
+            status.HTTP_400_BAD_REQUEST, "AI failure diagnosis is only available for failed task instances"
         )
-    if task_state == TaskInstanceState.FAILED:
-        _require_task_log_access(dag_id=dag_id, user=user)
-    resource_analysis_error: str | None = None
-    try:
-        resource_analysis, resource_analysis_cached = analyze_task_instance_resources(
-            dag_id=dag_id,
-            run_id=dag_run_id,
-            task_id=task_id,
-            map_index=map_index,
-            try_number=try_number,
-            dag_bag=dag_bag,
-            session=session,
-        )
-    except AIDiagnosisDisabledError as error:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
-    except AIResourceAnalysisTaskNotFoundError as error:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
-    except AIResourceAnalysisUnavailableError as error:
-        # A Ray dashboard is optional for failure-cause diagnosis.  Preserve the
-        # established failure-diagnosis path and surface the Ray-data condition
-        # separately; a successful task will be rejected below because it has no
-        # failure diagnosis to return.
-        resource_analysis = None
-        resource_analysis_cached = False
-        resource_analysis_error = str(error)
-    except AIResourceAnalysisInvalidTaskStateError as error:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(error)) from error
-    except (AIDiagnosisLLMProxyError, AIResourceAnalysisResponseError) as error:
-        # A failed task can still have a useful failure diagnosis when the
-        # independent Ray resource-analysis call cannot be completed.
-        resource_analysis = None
-        resource_analysis_cached = False
-        resource_analysis_error = str(error)
-
-    if resource_analysis is not None and resource_analysis.state != TaskInstanceState.FAILED:
-        return _ai_diagnosis_response(
-            None,
-            cached=False,
-            resource_analysis=resource_analysis,
-            resource_analysis_cached=resource_analysis_cached,
-        )
-
+    _require_task_log_access(dag_id=dag_id, user=user)
     try:
         diagnosis, cached = diagnose_task_instance(
             dag_id=dag_id,
@@ -1023,23 +993,13 @@ def get_task_instance_ai_diagnosis(
             dag_bag=dag_bag,
             session=session,
         )
-    except AIDiagnosisDisabledError as error:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
-    except AIDiagnosisTaskNotFoundError as error:
+    except (AIDiagnosisDisabledError, AIDiagnosisTaskNotFoundError) as error:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(error)) from error
     except AIDiagnosisInvalidTaskStateError as error:
-        if resource_analysis_error is not None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, resource_analysis_error) from error
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(error)) from error
     except (AIDiagnosisLogReadError, AIDiagnosisLLMProxyError) as error:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(error)) from error
-    return _ai_diagnosis_response(
-        diagnosis,
-        cached=cached,
-        resource_analysis=resource_analysis,
-        resource_analysis_cached=resource_analysis_cached,
-        resource_analysis_error=resource_analysis_error,
-    )
+    return _ai_diagnosis_response(diagnosis, cached=cached)
 
 
 @task_instances_router.get(

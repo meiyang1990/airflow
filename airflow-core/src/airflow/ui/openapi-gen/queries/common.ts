@@ -537,6 +537,16 @@ export const UseTaskInstanceServiceGetRayDashboardMetricSamplesKeyFn = ({ actorN
   taskId: string;
   tryNumber: number;
 }, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetRayDashboardMetricSamplesKey, ...(queryKey ?? [{ actorName, dagId, dagRunId, endDate, limit, mapIndex, metricName, nodeType, offset, podIp, startDate, state, taskId, tryNumber }])];
+export type TaskInstanceServiceGetTaskInstanceAiResourceAnalysisDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getTaskInstanceAiResourceAnalysis>>;
+export type TaskInstanceServiceGetTaskInstanceAiResourceAnalysisQueryResult<TData = TaskInstanceServiceGetTaskInstanceAiResourceAnalysisDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
+export const useTaskInstanceServiceGetTaskInstanceAiResourceAnalysisKey = "TaskInstanceServiceGetTaskInstanceAiResourceAnalysis";
+export const UseTaskInstanceServiceGetTaskInstanceAiResourceAnalysisKeyFn = ({ dagId, dagRunId, mapIndex, taskId, tryNumber }: {
+  dagId: string;
+  dagRunId: string;
+  mapIndex: number;
+  taskId: string;
+  tryNumber: number;
+}, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetTaskInstanceAiResourceAnalysisKey, ...(queryKey ?? [{ dagId, dagRunId, mapIndex, taskId, tryNumber }])];
 export type TaskInstanceServiceGetTaskInstanceAiDiagnosisDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getTaskInstanceAiDiagnosis>>;
 export type TaskInstanceServiceGetTaskInstanceAiDiagnosisQueryResult<TData = TaskInstanceServiceGetTaskInstanceAiDiagnosisDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
 export const useTaskInstanceServiceGetTaskInstanceAiDiagnosisKey = "TaskInstanceServiceGetTaskInstanceAiDiagnosis";

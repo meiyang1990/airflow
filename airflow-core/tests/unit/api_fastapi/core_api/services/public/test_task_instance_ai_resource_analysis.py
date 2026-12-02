@@ -17,6 +17,7 @@
 # under the License.
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -33,19 +34,16 @@ from airflow.api_fastapi.core_api.services.public.task_instance_ai_resource_anal
 from airflow.utils.state import TaskInstanceState
 
 
-def test_resource_analysis_prompt_includes_log_excerpt_only_when_provided():
-    payload = {"evidence": [{"id": "e-1"}], "schema_version": "1"}
+def test_resource_analysis_prompt_contains_only_resource_payload():
+    prompt = _build_resource_analysis_prompt({"evidence": [{"id": "e-1"}], "schema_version": "2"})
 
-    successful_prompt = _build_resource_analysis_prompt(payload)
-    failed_prompt = _build_resource_analysis_prompt(payload, failure_log_excerpt=["connection timed out"])
-
-    assert "失败任务日志摘录" not in successful_prompt
-    assert "connection timed out" not in successful_prompt
-    assert "失败任务日志摘录" in failed_prompt
-    assert "connection timed out" in failed_prompt
+    assert "规范化 Ray 资源载荷" in prompt
+    assert "e-1" in prompt
+    assert "失败任务日志摘录" not in prompt
 
 
-def test_successful_resource_analysis_omits_failure_logs_and_persists_result(monkeypatch):
+@pytest.mark.parametrize("state", [TaskInstanceState.SUCCESS, TaskInstanceState.FAILED])
+def test_resource_analysis_uses_only_metrics_and_persists_result(monkeypatch, state):
     from airflow.api_fastapi.core_api.services.public import task_instance_ai_resource_analysis as service
 
     session = Mock()
@@ -54,7 +52,7 @@ def test_successful_resource_analysis_omits_failure_logs_and_persists_result(mon
     monkeypatch.setattr(
         service,
         "_get_task_instance_attempt",
-        lambda **_: SimpleNamespace(state=TaskInstanceState.SUCCESS),
+        lambda **_: SimpleNamespace(state=state),
     )
     monkeypatch.setattr(
         service, "get_ray_dashboard_task_instance", lambda **_: SimpleNamespace(id="dashboard")
@@ -81,50 +79,6 @@ def test_successful_resource_analysis_omits_failure_logs_and_persists_result(mon
     assert analysis.summary == "capacity is sufficient"
     assert "失败任务日志摘录" not in proxy.call_args.kwargs["messages"][1]["content"]
     session.add.assert_called_once_with(analysis)
-
-
-def test_failed_resource_analysis_includes_permitted_failure_log_excerpt(monkeypatch):
-    from airflow.api_fastapi.core_api.services.public import task_instance_ai_resource_analysis as service
-
-    session = Mock()
-    payload = {"evidence": [{"id": "e-1"}], "schema_version": "1"}
-    monkeypatch.setattr(service, "is_ai_diagnosis_enabled", lambda: True)
-    monkeypatch.setattr(
-        service,
-        "_get_task_instance_attempt",
-        lambda **_: SimpleNamespace(state=TaskInstanceState.FAILED),
-    )
-    monkeypatch.setattr(
-        service, "get_ray_dashboard_task_instance", lambda **_: SimpleNamespace(id="dashboard")
-    )
-    monkeypatch.setattr(service, "build_ray_resource_analysis_payload", lambda **_: payload)
-    monkeypatch.setattr(service, "get_task_instance_ai_resource_analysis", lambda **_: None)
-    monkeypatch.setattr(service, "_attach_task_to_ti", lambda *_, **__: None)
-    monkeypatch.setattr(service, "_read_log_lines", lambda *_, **__: ["connection timed out"])
-    monkeypatch.setattr(service, "extract_diagnosis_log_excerpt", lambda *_, **__: ["connection timed out"])
-    proxy = Mock(
-        return_value={
-            "content": (
-                '{"summary":"capacity is sufficient","items":[{"scope":"worker-1","resource":"cpu",'
-                '"observation":"25% utilization","allocation_concern":"none","evidence_ids":["e-1"],'
-                '"recommendation":"Keep the current configuration.","confidence":"high",'
-                '"data_quality":"complete"}]}'
-            )
-        }
-    )
-    monkeypatch.setattr(service, "_call_llm_proxy", proxy)
-
-    service.analyze_task_instance_resources(
-        dag_id="dag",
-        run_id="run",
-        task_id="task",
-        map_index=-1,
-        try_number=1,
-        dag_bag=object(),
-        session=session,
-    )
-
-    assert "connection timed out" in proxy.call_args.kwargs["messages"][1]["content"]
 
 
 def test_resource_analysis_cache_hit_skips_proxy(monkeypatch):
@@ -180,6 +134,91 @@ def test_resource_analysis_parser_allows_explicit_insufficient_evidence():
 
     assert summary == "not enough samples"
     assert items[0]["data_quality"] == "insufficient"
+
+
+@pytest.mark.parametrize("valid_evidence_ids", [set(), {"e-1"}])
+def test_resource_analysis_parser_allows_insufficient_data_without_evidence(valid_evidence_ids):
+    _, items = _parse_resource_analysis_content(
+        json.dumps(
+            {
+                "summary": "No usable CPU metrics",
+                "items": [
+                    {
+                        "scope": "cluster",
+                        "resource": "cpu",
+                        "observation": "CPU metrics are unavailable",
+                        "allocation_concern": "Cannot assess allocation",
+                        "recommendation": "Collect CPU metrics before recommending a configuration",
+                        "confidence": "low",
+                        "data_quality": "insufficient",
+                        "evidence_ids": [],
+                    }
+                ],
+            }
+        ),
+        valid_evidence_ids=valid_evidence_ids,
+    )
+
+    assert items[0]["evidence_ids"] == []
+    assert items[0]["data_quality"] == "insufficient"
+
+
+def test_resource_analysis_parser_normalizes_whitespace_and_enum_case():
+    summary, items = _parse_resource_analysis_content(
+        '{"summary":" analysis ", "items":[{"scope":" worker-1 ", "resource":" CPU ", '
+        '"observation":" observed ", "allocation_concern":" none ", "evidence_ids":[" e-1 "], '
+        '"recommendation":" keep configuration ", "confidence":" high ", "data_quality":" COMPLETE "}]}',
+        valid_evidence_ids={"e-1"},
+    )
+
+    assert summary == "analysis"
+    assert items == [
+        {
+            "scope": "worker-1",
+            "resource": "cpu",
+            "observation": "observed",
+            "allocation_concern": "none",
+            "evidence_ids": ["e-1"],
+            "recommendation": "keep configuration",
+            "confidence": "high",
+            "data_quality": "complete",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "invalid_field"),
+    [
+        ({"resource": "cpu|memory"}, "resource"),
+        ({"data_quality": "unknown"}, "data_quality"),
+        ({"scope": None}, "scope"),
+        ({"recommendation": " "}, "recommendation"),
+        ({"confidence": 1}, "confidence"),
+        ({"evidence_ids": []}, "evidence_ids"),
+        ({"evidence_ids": None}, "evidence_ids"),
+        ({"evidence_ids": "e-1"}, "evidence_ids"),
+        ({"evidence_ids": [1]}, "evidence_ids"),
+        ({"evidence_ids": [" "]}, "evidence_ids"),
+        ({"evidence_ids": ["e-2"], "data_quality": "insufficient"}, "evidence_ids"),
+    ],
+)
+def test_resource_analysis_parser_identifies_invalid_item_fields(overrides, invalid_field):
+    item = {
+        "scope": "worker-1",
+        "resource": "cpu",
+        "observation": "observed",
+        "allocation_concern": "none",
+        "recommendation": "keep configuration",
+        "confidence": "high",
+        "data_quality": "complete",
+        "evidence_ids": ["e-1"],
+    }
+    item.update(overrides)
+
+    with pytest.raises(AIResourceAnalysisResponseError, match=rf"item 1: {invalid_field}\b"):
+        _parse_resource_analysis_content(
+            json.dumps({"summary": "analysis", "items": [item]}), valid_evidence_ids={"e-1"}
+        )
 
 
 @pytest.mark.parametrize(

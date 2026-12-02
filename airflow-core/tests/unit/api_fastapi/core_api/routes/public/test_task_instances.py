@@ -6452,10 +6452,6 @@ class TestTaskInstanceAIDiagnosis:
         )
 
     def test_ai_diagnosis_returns_cached_result(self, test_client, session, create_task_instance):
-        from airflow.api_fastapi.core_api.services.public.task_instance_ai_resource_analysis import (
-            AIResourceAnalysisUnavailableError,
-        )
-
         ti = create_task_instance(task_id="ai_diagnosis_route", state=State.FAILED)
         ti.try_number = self.TRY_NUMBER
         session.merge(ti)
@@ -6465,8 +6461,8 @@ class TestTaskInstanceAIDiagnosis:
         with (
             mock.patch(
                 "airflow.api_fastapi.core_api.routes.public.task_instances.analyze_task_instance_resources",
-                side_effect=AIResourceAnalysisUnavailableError("Ray Dashboard data is not available"),
-            ),
+                autospec=True,
+            ) as resource_mock,
             mock.patch(
                 "airflow.api_fastapi.core_api.routes.public.task_instances.diagnose_task_instance",
                 return_value=(diagnosis, True),
@@ -6488,6 +6484,8 @@ class TestTaskInstanceAIDiagnosis:
             }
         ]
         diagnose_mock.assert_called_once()
+        resource_mock.assert_not_called()
+        assert "resource_analysis" not in body
 
     def test_latest_ai_diagnosis_returns_history(self, test_client, session, create_task_instance):
         ti = create_task_instance(task_id="ai_diagnosis_route_history", state=State.FAILED)
@@ -6514,8 +6512,11 @@ class TestTaskInstanceAIDiagnosis:
         assert response.status_code == 404
         assert response.json()["detail"] == "AI diagnosis history not found"
 
-    def test_ai_diagnosis_rejects_non_failed_task(self, test_client, session, create_task_instance):
-        ti = create_task_instance(task_id="ai_diagnosis_success", state=State.SUCCESS)
+    @pytest.mark.parametrize("state", [State.SUCCESS, State.FAILED])
+    def test_resource_analysis_does_not_diagnose_failure(
+        self, test_client, session, create_task_instance, state
+    ):
+        ti = create_task_instance(task_id="ai_resource_analysis", state=state)
         ti.try_number = self.TRY_NUMBER
         session.merge(ti)
         session.commit()
@@ -6526,7 +6527,7 @@ class TestTaskInstanceAIDiagnosis:
             task_id=ti.task_id,
             map_index=ti.map_index,
             try_number=self.TRY_NUMBER,
-            state=State.SUCCESS,
+            state=state,
             analysis_schema_version="1",
             ray_payload_sha256="a" * 64,
             summary="Worker CPU capacity is sufficient.",
@@ -6552,19 +6553,88 @@ class TestTaskInstanceAIDiagnosis:
         with (
             mock.patch(
                 "airflow.api_fastapi.core_api.routes.public.task_instances.analyze_task_instance_resources",
+                autospec=True,
                 return_value=(resource_analysis, False),
             ) as resource_analysis_mock,
             mock.patch(
-                "airflow.api_fastapi.core_api.routes.public.task_instances.diagnose_task_instance"
+                "airflow.api_fastapi.core_api.routes.public.task_instances.diagnose_task_instance",
+                autospec=True,
             ) as diagnose_mock,
+        ):
+            response = test_client.get(
+                self._diagnosis_url(ti).replace("/aiDiagnosis?", "/aiResourceAnalysis?")
+            )
+
+        assert response.status_code == 200
+        assert response.json()["summary"] == "Worker CPU capacity is sufficient."
+        assert "resource_analysis" not in response.json()
+        resource_analysis_mock.assert_called_once()
+        diagnose_mock.assert_not_called()
+
+    @pytest.mark.parametrize("state", [State.SUCCESS, State.RUNNING])
+    def test_ai_diagnosis_rejects_non_failed_task(self, test_client, session, create_task_instance, state):
+        ti = create_task_instance(task_id="ai_diagnosis_not_failed", state=state)
+        ti.try_number = self.TRY_NUMBER
+        session.merge(ti)
+        session.commit()
+        with (
+            mock.patch(
+                "airflow.api_fastapi.core_api.routes.public.task_instances.diagnose_task_instance",
+                autospec=True,
+            ) as diagnose_mock,
+            mock.patch(
+                "airflow.api_fastapi.core_api.routes.public.task_instances.analyze_task_instance_resources",
+                autospec=True,
+            ) as resource_mock,
         ):
             response = test_client.get(self._diagnosis_url(ti))
 
-        assert response.status_code == 200
-        assert response.json()["summary"] is None
-        assert response.json()["resource_analysis"]["summary"] == "Worker CPU capacity is sufficient."
-        resource_analysis_mock.assert_called_once()
+        assert response.status_code == 400
         diagnose_mock.assert_not_called()
+        resource_mock.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("error_name", "status_code"),
+        [
+            ("AIResourceAnalysisTaskNotFoundError", 404),
+            ("AIResourceAnalysisUnavailableError", 404),
+            ("AIResourceAnalysisInvalidTaskStateError", 400),
+            ("AIResourceAnalysisResponseError", 502),
+        ],
+    )
+    def test_resource_analysis_errors_do_not_call_failure_diagnosis(
+        self, test_client, create_task_instance, error_name, status_code
+    ):
+        from airflow.api_fastapi.core_api.services.public import task_instance_ai_resource_analysis as service
+
+        ti = create_task_instance(task_id="ai_resource_error", state=State.FAILED)
+        with (
+            mock.patch(
+                "airflow.api_fastapi.core_api.routes.public.task_instances.analyze_task_instance_resources",
+                autospec=True,
+                side_effect=getattr(service, error_name)("Resource analysis unavailable"),
+            ),
+            mock.patch(
+                "airflow.api_fastapi.core_api.routes.public.task_instances.diagnose_task_instance",
+                autospec=True,
+            ) as diagnose_mock,
+        ):
+            response = test_client.get(
+                self._diagnosis_url(ti).replace("/aiDiagnosis?", "/aiResourceAnalysis?")
+            )
+
+        assert response.status_code == status_code
+        assert response.json()["detail"] == "Resource analysis unavailable"
+        diagnose_mock.assert_not_called()
+
+    def test_resource_analysis_requires_authentication(
+        self, unauthenticated_test_client, create_task_instance
+    ):
+        ti = create_task_instance(task_id="ai_resource_auth", state=State.SUCCESS)
+        response = unauthenticated_test_client.get(
+            self._diagnosis_url(ti).replace("/aiDiagnosis?", "/aiResourceAnalysis?")
+        )
+        assert response.status_code == 401
 
     def test_ai_diagnosis_requires_authentication(self, unauthenticated_test_client, create_task_instance):
         ti = create_task_instance(task_id="ai_diagnosis_auth", state=State.FAILED)
