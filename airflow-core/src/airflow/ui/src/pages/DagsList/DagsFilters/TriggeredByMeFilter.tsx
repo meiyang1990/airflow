@@ -16,8 +16,6 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useTranslation } from "react-i18next";
-
 import { ButtonGroupToggle } from "src/components/ui";
 
 type TriggeredByMeValue = "all" | "mine";
@@ -28,11 +26,9 @@ type Props = {
 };
 
 export const TriggeredByMeFilter = ({ onChange, value }: Props) => {
-  const { t: translate } = useTranslation("dags");
-
   const options = [
-    { label: translate("filters.triggeredByMe.all"), value: "all" as const },
-    { label: translate("filters.triggeredByMe.mine"), value: "mine" as const },
+    { label: "全部", value: "all" as const },
+    { label: "我跑过的任务", value: "mine" as const },
   ];
 
   return <ButtonGroupToggle<TriggeredByMeValue> onChange={onChange} options={options} value={value} />;

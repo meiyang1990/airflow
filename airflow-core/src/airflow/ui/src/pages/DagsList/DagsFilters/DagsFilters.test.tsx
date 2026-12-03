@@ -52,7 +52,7 @@ describe("Triggered by me filter", () => {
 
     await waitFor(() => expect(screen.getByText("paused_dag")).toBeInTheDocument());
     expect(screen.getByText("tutorial_taskflow_api_success")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "filters.triggeredByMe.mine" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "我跑过的任务" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "filters.paused.active" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "filters.paused.paused" })).not.toBeInTheDocument();
   });
@@ -61,7 +61,7 @@ describe("Triggered by me filter", () => {
     render(<AppWrapper initialEntries={["/dags?offset=15&last_dag_run_state=success&favorite=true"]} />);
 
     await waitFor(() => expect(screen.getByText("tutorial_taskflow_api_success")).toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: "filters.triggeredByMe.mine" }));
+    fireEvent.click(screen.getByRole("button", { name: "我跑过的任务" }));
 
     await waitFor(() =>
       expect(vi.mocked(useDags).mock.lastCall?.[0]).toMatchObject({
@@ -72,7 +72,7 @@ describe("Triggered by me filter", () => {
       }),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "filters.triggeredByMe.all" }));
+    fireEvent.click(screen.getByRole("button", { name: "全部" }));
     await waitFor(() =>
       expect(vi.mocked(useDags).mock.lastCall?.[0]).toMatchObject({
         isFavorite: true,
@@ -97,7 +97,7 @@ describe("Triggered by me filter", () => {
     await waitFor(() => expect(screen.getByText("tutorial_taskflow_api_success")).toBeInTheDocument());
     expect(screen.queryByText("paused_dag")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "filters.triggeredByMe.mine" }));
+    fireEvent.click(screen.getByRole("button", { name: "我跑过的任务" }));
     await waitFor(() =>
       expect(vi.mocked(useDags).mock.lastCall?.[0]).toMatchObject({ paused: false, triggeredByMe: true }),
     );
