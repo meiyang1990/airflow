@@ -18,10 +18,12 @@
 from __future__ import annotations
 
 from multiprocessing import get_context
+from unittest import mock
 
 import pytest
 from sqlalchemy import select
 
+import airflow.dag_processing.collection
 from airflow.dag_processing.collection import update_dag_parsing_results_in_db
 from airflow.models.dag import DagModel
 from airflow.models.dag_version import DagVersion
@@ -144,6 +146,107 @@ def test_same_batch_cannot_assign_two_owners(tmp_path, testing_dag_bundle):
         assert len(session.scalars(select(DagVersion)).all()) == 1
 
 
+@pytest.mark.parametrize("replacement", ["renamed", None])
+def test_successful_parse_releases_removed_id_and_preserves_history(
+    tmp_path, testing_dag_bundle, replacement
+):
+    original = make_dag(tmp_path, "occupied", "original.py")
+    sibling = make_dag(tmp_path, "sibling", "original.py")
+    with create_session() as session:
+        assert not persist([original, sibling], session)
+        history = {
+            name: [row for row in rows if row.get("dag_id") == "occupied"]
+            for name, rows in stored_rows(session).items()
+            if name != DagModel.__tablename__
+        }
+    remaining = [make_dag(tmp_path, "sibling", "original.py")]
+    if replacement:
+        remaining.append(make_dag(tmp_path, replacement, "original.py"))
+    with create_session() as session:
+        assert not persist(remaining, session)
+        released = session.get(DagModel, "occupied")
+        assert released.relative_fileloc is None
+        assert released.is_stale is True
+        assert session.get(DagModel, "sibling").relative_fileloc == "original.py"
+        for name, rows in stored_rows(session).items():
+            if name in history:
+                assert all(row in rows for row in history[name])
+    with create_session() as session:
+        assert not persist([make_dag(tmp_path, "occupied", "claimant.py")], session)
+        claimed = session.get(DagModel, "occupied")
+        assert claimed.relative_fileloc == "claimant.py"
+        assert claimed.is_stale is False
+
+
+def test_successful_empty_parse_releases_ownership(tmp_path, testing_dag_bundle):
+    with create_session() as session:
+        assert not persist([make_dag(tmp_path, "occupied", "original.py")], session)
+    with create_session() as session:
+        update_dag_parsing_results_in_db(
+            "testing", None, [], {}, None, set(), session, files_parsed={("testing", "original.py")}
+        )
+        assert session.get(DagModel, "occupied").relative_fileloc is None
+    with create_session() as session:
+        assert not persist([make_dag(tmp_path, "occupied", "claimant.py")], session)
+
+
+@pytest.mark.parametrize("failure", ["import", "serialization", "conflict"])
+def test_failed_parse_does_not_release_previous_ids(tmp_path, testing_dag_bundle, failure):
+    original = make_dag(tmp_path, "occupied", "original.py")
+    other = make_dag(tmp_path, "other", "other.py")
+    with create_session() as session:
+        assert not persist([original, other], session)
+    replacement = make_dag(tmp_path, "other" if failure == "conflict" else "renamed", "original.py")
+    errors = {("testing", "original.py"): "Import failed"} if failure == "import" else {}
+    with (
+        create_session() as session,
+        mock.patch(
+            "airflow.dag_processing.collection._serialize_dag_capturing_errors",
+            side_effect=(
+                None
+                if failure == "serialization"
+                else airflow.dag_processing.collection._serialize_dag_capturing_errors
+            ),
+            autospec=True,
+        ) as serialize,
+    ):
+        if failure == "serialization":
+            serialize.return_value = [(("testing", "original.py"), "Serialization failed")]
+        update_dag_parsing_results_in_db(
+            "testing",
+            None,
+            [replacement],
+            errors,
+            None,
+            set(),
+            session,
+            files_parsed={("testing", "original.py")},
+        )
+        assert errors
+        assert session.get(DagModel, "occupied").relative_fileloc == "original.py"
+
+
+def test_empty_parse_in_other_bundle_cannot_release_owner(tmp_path, testing_dag_bundle):
+    with create_session() as session:
+        assert not persist([make_dag(tmp_path, "occupied", "original.py")], session)
+    with create_session() as session:
+        update_dag_parsing_results_in_db(
+            "other", None, [], {}, None, set(), session, files_parsed={("other", "original.py")}
+        )
+        assert session.get(DagModel, "occupied").relative_fileloc == "original.py"
+
+
+def test_released_id_retains_bundle_boundary_for_historical_records(tmp_path, testing_dag_bundle):
+    with create_session() as session:
+        assert not persist([make_dag(tmp_path, "occupied", "original.py")], session)
+    with create_session() as session:
+        assert not persist([make_dag(tmp_path, "renamed", "original.py")], session)
+    with create_session() as session:
+        before = stored_rows(session)
+        assert persist([make_dag(tmp_path, "occupied", "claimant.py")], session, bundle="other")
+        assert stored_rows(session) == before
+
+
 def test_all_conflicts_in_one_file_preserve_parser_errors_and_originals(tmp_path, testing_dag_bundle):
     originals = [make_dag(tmp_path, "occupied_one", "one.py"), make_dag(tmp_path, "occupied_two", "two.py")]
     conflicts = [make_dag(tmp_path, dag.dag_id, "later.py") for dag in originals]
@@ -177,6 +280,32 @@ def register_in_process(data, started, result):
         started.set()
         errors = persist([LazyDeserializedDAG(data=data)], session)
     result.put(errors)
+
+
+def test_process_can_claim_id_after_rename_transaction_commits(tmp_path, testing_dag_bundle):
+    with create_session() as session:
+        assert not persist([make_dag(tmp_path, "occupied", "original.py")], session)
+    renamed = make_dag(tmp_path, "renamed", "original.py")
+    claimant = make_dag(tmp_path, "occupied", "claimant.py")
+    ctx = get_context("spawn")
+    started, result = ctx.Event(), ctx.Queue()
+    process = ctx.Process(target=register_in_process, args=(claimant.data, started, result))
+    try:
+        with create_session() as session:
+            assert not persist([renamed], session)
+            process.start()
+            assert started.wait(30)
+        assert not result.get(timeout=30)
+        process.join(timeout=30)
+        assert process.exitcode == 0
+        with create_session() as session:
+            assert session.get(DagModel, "occupied").relative_fileloc == "claimant.py"
+            assert session.get(DagModel, "renamed").relative_fileloc == "original.py"
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=10)
+        result.close()
 
 
 @pytest.mark.parametrize("winner", ["first.py", "second.py"])

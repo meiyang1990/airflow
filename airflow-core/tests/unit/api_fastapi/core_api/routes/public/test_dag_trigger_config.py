@@ -152,6 +152,24 @@ class TestDagTriggerConfig:
         assert response.status_code == 200
         assert response.json()["conf"] == conf
 
+    @pytest.mark.parametrize("relative_fileloc", [None, "other.py"])
+    @pytest.mark.parametrize("same_bundle", [True, False])
+    def test_only_released_stale_id_can_be_reused(
+        self, test_client, session, relative_fileloc, same_bundle, testing_dag_bundle
+    ):
+        source = session.get(DagModel, DAG_ID)
+        session.add(
+            DagModel(
+                dag_id="old_id",
+                bundle_name=source.bundle_name if same_bundle else "testing",
+                relative_fileloc=relative_fileloc,
+                is_stale=True,
+            )
+        )
+        session.commit()
+        response = test_client.put(URL, json={"conf": {"json_conf": {"dag": {"dag_id": "old_id"}}}})
+        assert response.status_code == (200 if relative_fileloc is None and same_bundle else 409)
+
     @pytest.mark.parametrize("prefix", ["main_", "test_", "dev_", ""])
     @pytest.mark.parametrize("occupied", [False, True])
     @pytest.mark.parametrize("raw_id", [" occupied ", "main_occupied", 123])

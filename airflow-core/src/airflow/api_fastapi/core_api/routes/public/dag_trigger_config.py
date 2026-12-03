@@ -131,9 +131,10 @@ def put_dag_trigger_config(
             )
         target_id = f"{prefix}{target_id}"
         target = session.get(DagModel, target_id)
-        if target is not None and (target.bundle_name, target.relative_fileloc) != (
-            source.bundle_name,
-            source.relative_fileloc,
+        if (
+            target is not None
+            and (target.relative_fileloc is not None or target.bundle_name != source.bundle_name)
+            and (target.bundle_name, target.relative_fileloc) != (source.bundle_name, source.relative_fileloc)
         ):
             raise HTTPException(
                 status.HTTP_409_CONFLICT,

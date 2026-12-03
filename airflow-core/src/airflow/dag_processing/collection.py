@@ -31,7 +31,7 @@ import traceback
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import structlog
-from sqlalchemy import delete, func, insert, select, tuple_, update
+from sqlalchemy import delete, func, insert, or_, select, tuple_, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, joinedload, load_only
 
@@ -457,7 +457,9 @@ def update_dag_parsing_results_in_db(
     - DagWarning
     - DAG Permissions
 
-    This function will not remove any rows for dags not passed in. It will remove parse errors and warnings
+    This function will not remove any rows for dags not passed in. A successfully parsed file releases
+    ownership of IDs it no longer emits, retaining their historical records as stale DAGs without a source.
+    It will remove parse errors and warnings
     from dags/dag files that are passed in. In order words, if a DAG is passed in with a fileloc of `a.py`
     then all warnings and errors related to this file will be removed.
 
@@ -470,6 +472,12 @@ def update_dag_parsing_results_in_db(
     # Retry 'DAG.bulk_write_to_db' & 'SerializedDagModel.bulk_sync_to_db' in case
     # of any Operational Errors
     # In case of failures, provide_session handles rollback
+    parsed_files = (
+        files_parsed if files_parsed is not None else {(bundle_name, dag.relative_fileloc) for dag in dags}
+    )
+    emitted_ids: dict[tuple[str, str], set[str]] = {}
+    for dag in dags:
+        emitted_ids.setdefault((bundle_name, dag.relative_fileloc), set()).add(dag.dag_id)
     for attempt in run_with_db_retries(logger=log):
         with attempt:
             serialize_errors = []
@@ -482,7 +490,17 @@ def update_dag_parsing_results_in_db(
             )
             log.debug("Calling the DAG.bulk_sync_to_db method")
             try:
-                lifecycle = DagLifecycle.lock((dag.dag_id for dag in dags), session=session)
+                # Lock both incoming and previously emitted IDs in one stable order.
+                # Renaming a DAG must release its old source without deleting its history.
+                previous_ids = set(
+                    session.scalars(
+                        select(DagModel.dag_id).where(
+                            DagModel.bundle_name == bundle_name,
+                            tuple_(DagModel.bundle_name, DagModel.relative_fileloc).in_(parsed_files),
+                        )
+                    )
+                )
+                lifecycle = DagLifecycle.lock(previous_ids | {dag.dag_id for dag in dags}, session=session)
                 active_dags = [dag for dag in dags if lifecycle[dag.dag_id].deleted_at is None]
                 # Read ownership only after acquiring the stable ID locks, including
                 # for IDs that have never been registered. A locking read also sees
@@ -491,7 +509,10 @@ def update_dag_parsing_results_in_db(
                     dag_id: (name, path)
                     for dag_id, name, path in session.execute(
                         select(DagModel.dag_id, DagModel.bundle_name, DagModel.relative_fileloc)
-                        .where(DagModel.dag_id.in_([dag.dag_id for dag in active_dags]))
+                        .where(
+                            DagModel.dag_id.in_([dag.dag_id for dag in active_dags]),
+                            or_(DagModel.relative_fileloc.is_not(None), DagModel.bundle_name != bundle_name),
+                        )
                         .with_for_update()
                     )
                 }
@@ -546,6 +567,27 @@ def update_dag_parsing_results_in_db(
                     import_errors[key] = f"{previous}\n\n{error}"
                 else:
                     import_errors[key] = error
+            # Only a complete, successful parse can prove that a source stopped
+            # emitting an ID. Import/serialization failures must retain ownership.
+            previous_owners = session.execute(
+                select(DagModel.dag_id, DagModel.bundle_name, DagModel.relative_fileloc)
+                .where(DagModel.dag_id.in_(previous_ids))
+                .with_for_update()
+            ).all()
+            released_ids = [
+                dag_id
+                for dag_id, name, path in previous_owners
+                if (name, path) in parsed_files
+                and (name, path) not in import_errors
+                and dag_id not in emitted_ids.get((name, path), set())
+            ]
+            if released_ids:
+                session.execute(
+                    update(DagModel)
+                    .where(DagModel.dag_id.in_(released_ids))
+                    .values(relative_fileloc=None, is_stale=True, has_import_errors=False)
+                    .execution_options(synchronize_session="fetch")
+                )
     # Record import errors into the ORM - we don't retry on this one as it's not as critical that it works
     try:
         _update_import_errors(
