@@ -3076,6 +3076,10 @@ export type GetDagsUiData = {
     paused?: boolean | null;
     tags?: Array<(string)>;
     tagsMatchMode?: 'any' | 'all' | null;
+    /**
+     * Only DAGs manually triggered by the current user
+     */
+    triggeredByMe?: boolean;
 };
 
 export type GetDagsUiResponse = DAGWithLatestDagRunsCollectionResponse;

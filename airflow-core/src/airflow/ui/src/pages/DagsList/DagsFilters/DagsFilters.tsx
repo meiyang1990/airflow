@@ -23,22 +23,21 @@ import { useSearchParams } from "react-router-dom";
 
 import { useTableURLState } from "src/components/DataTable/useTableUrlState";
 import { SearchParamsKeys, type SearchParamsKeysType } from "src/constants/searchParams";
-import { useConfig } from "src/queries/useConfig";
 import { useDagTagsInfinite } from "src/queries/useDagTagsInfinite";
 
 import { useTagFilter } from "../useTagFilter";
 import { FavoriteFilter } from "./FavoriteFilter";
-import { PausedFilter } from "./PausedFilter";
 import { RequiredActionFilter } from "./RequiredActionFilter";
 import { StateFilters } from "./StateFilters";
 import { TagFilter } from "./TagFilter";
+import { TriggeredByMeFilter } from "./TriggeredByMeFilter";
 
 const {
   FAVORITE: FAVORITE_PARAM,
   LAST_DAG_RUN_STATE: LAST_DAG_RUN_STATE_PARAM,
   NEEDS_REVIEW: NEEDS_REVIEW_PARAM,
   OFFSET: OFFSET_PARAM,
-  PAUSED: PAUSED_PARAM,
+  TRIGGERED_BY_ME: TRIGGERED_BY_ME_PARAM,
 }: SearchParamsKeysType = SearchParamsKeys;
 
 type StateValue = "all" | "failed" | "queued" | "running" | "success";
@@ -60,7 +59,7 @@ export const DagsFilters = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const { selectedTags, setSelectedTags, setTagFilterMode, tagFilterMode } = useTagFilter();
 
-  const showPaused = searchParams.get(PAUSED_PARAM);
+  const triggeredByMe = searchParams.get(TRIGGERED_BY_ME_PARAM) === "true";
   const showFavorites = searchParams.get(FAVORITE_PARAM);
   const needsReview = searchParams.get(NEEDS_REVIEW_PARAM);
   const state = searchParams.get(LAST_DAG_RUN_STATE_PARAM);
@@ -73,9 +72,6 @@ export const DagsFilters = () => {
     tagNamePattern: pattern,
   });
 
-  const hidePausedDagsByDefault = Boolean(useConfig("hide_paused_dags_by_default"));
-  const defaultShowPaused: BooleanFilterValue = hidePausedDagsByDefault ? "false" : "all";
-
   const { setTableURLState, tableURLState } = useTableURLState();
   const { pagination, sorting } = tableURLState;
 
@@ -87,11 +83,11 @@ export const DagsFilters = () => {
     searchParams.delete(OFFSET_PARAM);
   };
 
-  const handlePausedChange = (value: BooleanFilterValue) => {
-    if (value === "all" && !hidePausedDagsByDefault) {
-      searchParams.delete(PAUSED_PARAM);
+  const handleTriggeredByMeChange = (value: "all" | "mine") => {
+    if (value === "all") {
+      searchParams.delete(TRIGGERED_BY_ME_PARAM);
     } else {
-      searchParams.set(PAUSED_PARAM, value);
+      searchParams.set(TRIGGERED_BY_ME_PARAM, "true");
     }
     resetPagination();
     setSearchParams(searchParams);
@@ -141,14 +137,13 @@ export const DagsFilters = () => {
   };
 
   const stateValue = toStateValue(state);
-  const pausedValue = toBooleanFilterValue(showPaused, defaultShowPaused);
   const favoriteValue = toBooleanFilterValue(showFavorites);
 
   return (
     <HStack flexWrap="wrap" gap={2} justifyContent="space-between">
       <StateFilters onChange={handleStateChange} value={stateValue} />
       <RequiredActionFilter needsReview={needsReview === "true"} onToggle={handleNeedsReviewToggle} />
-      <PausedFilter onChange={handlePausedChange} value={pausedValue} />
+      <TriggeredByMeFilter onChange={handleTriggeredByMeChange} value={triggeredByMe ? "mine" : "all"} />
       <TagFilter
         onMenuScrollToBottom={() => {
           void fetchNextPage();

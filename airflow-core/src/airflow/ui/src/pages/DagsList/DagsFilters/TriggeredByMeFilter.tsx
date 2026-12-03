@@ -20,21 +20,20 @@ import { useTranslation } from "react-i18next";
 
 import { ButtonGroupToggle } from "src/components/ui";
 
-type PausedValue = "all" | "false" | "true";
+type TriggeredByMeValue = "all" | "mine";
 
 type Props = {
-  readonly onChange: (value: PausedValue) => void;
-  readonly value: PausedValue;
+  readonly onChange: (value: TriggeredByMeValue) => void;
+  readonly value: TriggeredByMeValue;
 };
 
-export const PausedFilter = ({ onChange, value }: Props) => {
+export const TriggeredByMeFilter = ({ onChange, value }: Props) => {
   const { t: translate } = useTranslation("dags");
 
   const options = [
-    { label: translate("filters.paused.all"), value: "all" as const },
-    { label: translate("filters.paused.active"), value: "false" as const },
-    { label: translate("filters.paused.paused"), value: "true" as const },
+    { label: translate("filters.triggeredByMe.all"), value: "all" as const },
+    { label: translate("filters.triggeredByMe.mine"), value: "mine" as const },
   ];
 
-  return <ButtonGroupToggle<PausedValue> onChange={onChange} options={options} value={value} />;
+  return <ButtonGroupToggle<TriggeredByMeValue> onChange={onChange} options={options} value={value} />;
 };

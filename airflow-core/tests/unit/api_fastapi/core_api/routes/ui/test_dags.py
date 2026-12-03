@@ -22,6 +22,7 @@ from unittest import mock
 import pendulum
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from airflow.api_fastapi.auth.managers.models.resource_details import DagAccessEntity
@@ -52,6 +53,88 @@ pytestmark = pytest.mark.db_test
 
 
 class TestGetDagRuns(TestPublicDagEndpoint):
+    @pytest.mark.parametrize(
+        ("username", "run_type", "source", "expected_ids"),
+        [
+            ("test", DagRunType.MANUAL, DagRunTriggeredByType.UI, [DAG1_ID]),
+            ("test", DagRunType.MANUAL, DagRunTriggeredByType.REST_API, [DAG1_ID]),
+            ("other", DagRunType.MANUAL, DagRunTriggeredByType.UI, []),
+            ("tes", DagRunType.MANUAL, DagRunTriggeredByType.UI, []),
+            (None, DagRunType.MANUAL, DagRunTriggeredByType.UI, []),
+            ("test", DagRunType.SCHEDULED, DagRunTriggeredByType.TIMETABLE, []),
+            ("test", DagRunType.MANUAL, DagRunTriggeredByType.CLI, []),
+        ],
+    )
+    def test_triggered_by_me(self, test_client, session, username, run_type, source, expected_ids):
+        # Only an older run belongs to this user; the latest run belongs to someone else.
+        run = session.scalar(select(DagRun).where(DagRun.dag_id == DAG1_ID, DagRun.run_id == "run_id_1"))
+        run.triggering_user_name = username
+        run.run_type = run_type
+        run.triggered_by = source
+        session.commit()
+
+        response = test_client.get("/dags", params={"triggered_by_me": True})
+
+        assert response.status_code == 200
+        body = response.json()
+        assert [dag["dag_id"] for dag in body["dags"]] == expected_ids
+        assert body["total_entries"] == len(expected_ids)
+
+    @pytest.mark.parametrize(
+        ("params", "expected_ids", "expected_total"),
+        [
+            ({}, [DAG1_ID, DAG2_ID], 2),
+            ({"limit": 1}, [DAG1_ID], 2),
+            ({"limit": 1, "offset": 1}, [DAG2_ID], 2),
+            ({"offset": 2}, [], 2),
+            ({"tags": ["example"]}, [DAG1_ID], 1),
+            ({"paused": True}, [], 0),
+            ({"dag_id_pattern": "does_not_exist"}, [], 0),
+        ],
+    )
+    def test_triggered_by_me_pagination_and_filters(
+        self, test_client, session, params, expected_ids, expected_total
+    ):
+        # Multiple matching runs with different states must not duplicate DAGs or change the total.
+        runs = session.scalars(select(DagRun).where(DagRun.dag_id.in_([DAG1_ID, DAG2_ID])))
+        for run in runs:
+            run.triggering_user_name = "test"
+            run.triggered_by = DagRunTriggeredByType.UI
+        session.commit()
+
+        response = test_client.get("/dags", params={"triggered_by_me": True, "order_by": "dag_id", **params})
+
+        assert response.status_code == 200
+        body = response.json()
+        assert [dag["dag_id"] for dag in body["dags"]] == expected_ids
+        assert body["total_entries"] == expected_total
+
+    def test_triggered_by_me_false_does_not_filter(self, test_client):
+        response = test_client.get("/dags", params={"triggered_by_me": False})
+        assert response.status_code == 200
+        assert {dag["dag_id"] for dag in response.json()["dags"]} == {DAG1_ID, DAG2_ID}
+
+    @pytest.mark.parametrize("paused", [True, False])
+    def test_triggered_by_me_includes_paused_dags_and_respects_permissions(
+        self, test_client, session, paused
+    ):
+        run = session.scalar(select(DagRun).where(DagRun.dag_id == DAG1_ID, DagRun.run_id == "run_id_1"))
+        run.triggering_user_name = "test"
+        run.triggered_by = DagRunTriggeredByType.UI
+        session.get(DagModel, DAG1_ID).is_paused = paused
+        session.commit()
+
+        response = test_client.get("/dags", params={"triggered_by_me": True})
+        assert response.status_code == 200
+        assert [dag["dag_id"] for dag in response.json()["dags"]] == [DAG1_ID]
+
+        with mock.patch.object(
+            SimpleAuthManager, "get_authorized_dag_ids", autospec=True, return_value={DAG2_ID}
+        ):
+            response = test_client.get("/dags", params={"triggered_by_me": True})
+        assert response.status_code == 200
+        assert response.json() == {"dags": [], "total_entries": 0}
+
     @pytest.fixture(autouse=True)
     @provide_session
     def setup_dag_runs(self, session=None) -> None:

@@ -39,6 +39,7 @@ export const useDags = ({
   pendingHitl,
   tags,
   tagsMatchMode,
+  triggeredByMe,
 }: {
   dagDisplayNamePattern?: string;
   dagIdPattern?: string;
@@ -54,6 +55,7 @@ export const useDags = ({
   pendingHitl?: boolean;
   tags?: Array<string>;
   tagsMatchMode?: "all" | "any";
+  triggeredByMe?: boolean;
 }) => {
   const refetchInterval = useAutoRefresh({});
 
@@ -73,6 +75,7 @@ export const useDags = ({
       paused,
       tags,
       tagsMatchMode,
+      triggeredByMe,
     },
     undefined,
     {

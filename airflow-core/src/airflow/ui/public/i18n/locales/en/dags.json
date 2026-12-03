@@ -20,7 +20,11 @@
       "all": "All",
       "paused": "Paused"
     },
-    "runIdPatternFilter": "Search Dag Runs"
+    "runIdPatternFilter": "Search Dag Runs",
+    "triggeredByMe": {
+      "all": "All",
+      "mine": "Tasks I’ve run"
+    }
   },
   "ownerLink": "Owner link for {{owner}}",
   "runAndTaskActions": {

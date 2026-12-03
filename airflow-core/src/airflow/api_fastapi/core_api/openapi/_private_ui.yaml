@@ -238,6 +238,15 @@ paths:
           type: integer
           default: 10
           title: Dag Runs Limit
+      - name: triggered_by_me
+        in: query
+        required: false
+        schema:
+          type: boolean
+          description: Only DAGs manually triggered by the current user
+          default: false
+          title: Triggered By Me
+        description: Only DAGs manually triggered by the current user
       - name: limit
         in: query
         required: false

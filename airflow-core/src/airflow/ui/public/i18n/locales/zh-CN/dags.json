@@ -20,7 +20,11 @@
       "all": "全部",
       "paused": "暂停"
     },
-    "runIdPatternFilter": "搜索 Dag 执行"
+    "runIdPatternFilter": "搜索 Dag 执行",
+    "triggeredByMe": {
+      "all": "全部",
+      "mine": "我跑过的任务"
+    }
   },
   "ownerLink": "拥有者 {{owner}} 的地址",
   "runAndTaskActions": {

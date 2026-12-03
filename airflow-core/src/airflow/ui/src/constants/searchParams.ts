@@ -89,6 +89,7 @@ export enum SearchParamsKeys {
   TASK_ID_PATTERN = "task_id_pattern",
   TASK_STATE = "task_state",
   TRIGGER_RULE = "trigger_rule",
+  TRIGGERED_BY_ME = "triggered_by_me",
   TRIGGERING_USER_NAME_PATTERN = "triggering_user_name_pattern",
   TRY_NUMBER = "try_number",
   USER = "user",

@@ -1737,6 +1737,7 @@ export class DagService {
      * Get DAGs with recent DagRun.
      * @param data The data for the request.
      * @param data.dagRunsLimit
+     * @param data.triggeredByMe Only DAGs manually triggered by the current user
      * @param data.limit
      * @param data.offset
      * @param data.tags
@@ -1765,6 +1766,7 @@ export class DagService {
             url: '/ui/dags',
             query: {
                 dag_runs_limit: data.dagRunsLimit,
+                triggered_by_me: data.triggeredByMe,
                 limit: data.limit,
                 offset: data.offset,
                 tags: data.tags,

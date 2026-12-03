@@ -20,7 +20,7 @@ from __future__ import annotations
 from http.client import HTTPException
 from typing import Annotated
 
-from fastapi import Depends, status
+from fastapi import Depends, Query, status
 from sqlalchemy import and_, func, select
 
 from airflow.api_fastapi.auth.managers.models.resource_details import DagAccessEntity
@@ -69,6 +69,7 @@ from airflow.models.dag_favorite import DagFavorite
 from airflow.models.hitl import HITLDetail
 from airflow.models.taskinstance import TaskInstance
 from airflow.utils.state import TaskInstanceState
+from airflow.utils.types import DagRunTriggeredByType, DagRunType
 
 dags_router = AirflowRouter(prefix="/dags", tags=["DAG"])
 
@@ -119,6 +120,9 @@ def get_dags(
     session: SessionDep,
     user: GetUserDep,
     dag_runs_limit: int = 10,
+    triggered_by_me: Annotated[
+        bool, Query(description="Only DAGs manually triggered by the current user")
+    ] = False,
 ) -> DAGWithLatestDagRunsCollectionResponse:
     """Get DAGs with recent DagRun."""
     # Fetch DAGs with their latest DagRun and apply filters
@@ -129,6 +133,18 @@ def get_dags(
         order_by=order_by,
         dag_ids=readable_dags_filter.value,
     )
+    if triggered_by_me:
+        query = query.where(
+            select(DagRun.id)
+            .where(
+                DagRun.dag_id == DagModel.dag_id,
+                DagRun.triggering_user_name == user.get_name(),
+                DagRun.run_type == DagRunType.MANUAL,
+                DagRun.triggered_by.in_([DagRunTriggeredByType.UI, DagRunTriggeredByType.REST_API]),
+            )
+            .correlate(DagModel)
+            .exists()
+        )
 
     dags_select, total_entries = paginated_select(
         statement=query,

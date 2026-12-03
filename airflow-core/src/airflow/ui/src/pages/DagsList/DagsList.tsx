@@ -47,7 +47,6 @@ import { TriggerDAGButton } from "src/components/TriggerDag/TriggerDAGButton";
 import { DAGS_LIST_DISPLAY_KEY } from "src/constants/localStorage";
 import { SearchParamsKeys, type SearchParamsKeysType } from "src/constants/searchParams";
 import { DagsLayout } from "src/layouts/DagsLayout";
-import { useConfig } from "src/queries/useConfig";
 import { useDags } from "src/queries/useDags";
 
 import { DAGImportErrors } from "../Dashboard/Stats/DAGImportErrors";
@@ -186,6 +185,7 @@ const {
   OFFSET,
   OWNERS,
   PAUSED,
+  TRIGGERED_BY_ME,
 }: SearchParamsKeysType = SearchParamsKeys;
 
 const cardDef: CardDef<DAGWithLatestDagRunsResponse> = {
@@ -201,10 +201,9 @@ export const DagsList = () => {
   const [display, setDisplay] = useLocalStorage<"card" | "table">(DAGS_LIST_DISPLAY_KEY, "card");
   const dagRunsLimit = display === "card" ? 14 : 1;
 
-  const hidePausedDagsByDefault = Boolean(useConfig("hide_paused_dags_by_default"));
-  const defaultShowPaused = hidePausedDagsByDefault ? false : undefined;
-
+  const triggeredByMe = searchParams.get(TRIGGERED_BY_ME) === "true";
   const showPaused = searchParams.get(PAUSED);
+  const paused = showPaused === "true" ? true : showPaused === "false" ? false : undefined;
   const showFavorites = searchParams.get(FAVORITE);
 
   const lastDagRunState = searchParams.get(LAST_DAG_RUN_STATE) as DagRunState;
@@ -236,17 +235,8 @@ export const DagsList = () => {
     setSearchParams(searchParams);
   };
 
-  let paused = defaultShowPaused;
   let isFavorite = undefined;
   let pendingHitl = undefined;
-
-  if (showPaused === "all") {
-    paused = undefined;
-  } else if (showPaused === "true") {
-    paused = true;
-  } else if (showPaused === "false") {
-    paused = false;
-  }
 
   if (showFavorites === "true") {
     isFavorite = true;
@@ -273,6 +263,7 @@ export const DagsList = () => {
     pendingHitl,
     tags: selectedTags,
     tagsMatchMode: selectedMatchMode,
+    triggeredByMe,
   });
 
   const handleSortChange = ({ value }: SelectValueChangeDetails<Array<string>>) => {
