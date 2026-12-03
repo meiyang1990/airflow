@@ -27,6 +27,7 @@ import airflow.dag_processing.collection
 from airflow.dag_processing.collection import update_dag_parsing_results_in_db
 from airflow.models.dag import DagModel
 from airflow.models.dag_version import DagVersion
+from airflow.models.dagbundle import DagBundleModel
 from airflow.models.dagcode import DagCode
 from airflow.models.errors import ParseImportError
 from airflow.models.serialized_dag import SerializedDagModel
@@ -188,6 +189,56 @@ def test_successful_empty_parse_releases_ownership(tmp_path, testing_dag_bundle)
         assert session.get(DagModel, "occupied").relative_fileloc is None
     with create_session() as session:
         assert not persist([make_dag(tmp_path, "occupied", "claimant.py")], session)
+
+
+def test_same_file_can_rename_repeatedly_and_return_to_released_id(tmp_path, testing_dag_bundle):
+    seen = set()
+    for current in ("first", "second", "third", "first", "fourth", "second"):
+        seen.add(current)
+        with create_session() as session:
+            assert not persist([make_dag(tmp_path, current, "original.py")], session)
+            owned = session.scalars(
+                select(DagModel).where(
+                    DagModel.bundle_name == "testing", DagModel.relative_fileloc == "original.py"
+                )
+            ).all()
+            assert [dag.dag_id for dag in owned] == [current]
+            assert owned[0].is_stale is False
+            for old_id in seen - {current}:
+                released = session.get(DagModel, old_id)
+                assert released.relative_fileloc is None
+                assert released.is_stale is True
+            assert session.scalar(select(ParseImportError)) is None
+
+
+@pytest.mark.parametrize("other_bundle", ["testing", "other"])
+def test_repeated_rename_cannot_take_id_owned_by_any_other_source(tmp_path, testing_dag_bundle, other_bundle):
+    with create_session() as session:
+        if session.get(DagBundleModel, other_bundle) is None:
+            session.add(DagBundleModel(name=other_bundle))
+            session.flush()
+        assert not persist([make_dag(tmp_path, "occupied", "other.py")], session, bundle=other_bundle)
+    for current in ("first", "second", "third"):
+        with create_session() as session:
+            assert not persist([make_dag(tmp_path, current, "original.py")], session)
+        with create_session() as session:
+            errors = persist([make_dag(tmp_path, "occupied", "original.py")], session)
+            assert "DAG_ID_CONFLICT" in errors[("testing", "original.py")]
+            occupied = session.get(DagModel, "occupied")
+            assert (occupied.bundle_name, occupied.relative_fileloc) == (other_bundle, "other.py")
+            assert session.get(DagModel, current).relative_fileloc == "original.py"
+
+
+def test_old_id_reclaimed_by_another_file_cannot_be_taken_back(tmp_path, testing_dag_bundle):
+    for current in ("first", "second", "third"):
+        with create_session() as session:
+            assert not persist([make_dag(tmp_path, current, "original.py")], session)
+    with create_session() as session:
+        assert not persist([make_dag(tmp_path, "first", "claimant.py")], session)
+    with create_session() as session:
+        assert persist([make_dag(tmp_path, "first", "original.py")], session)
+        assert session.get(DagModel, "first").relative_fileloc == "claimant.py"
+        assert session.get(DagModel, "third").relative_fileloc == "original.py"
 
 
 @pytest.mark.parametrize("failure", ["import", "serialization", "conflict"])
