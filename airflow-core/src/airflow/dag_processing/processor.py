@@ -46,6 +46,7 @@ from airflow.sdk.execution_time.comms import (
     GetPreviousDagRun,
     GetPreviousTI,
     GetPrevSuccessfulDagRun,
+    GetTaskExecutionState,
     GetTaskStates,
     GetTICount,
     GetVariable,
@@ -59,6 +60,7 @@ from airflow.sdk.execution_time.comms import (
     PreviousTIResult,
     PrevSuccessfulDagRunResult,
     PutVariable,
+    TaskExecutionStateResult,
     TaskStatesResult,
     VariableResult,
     XComCountResponse,
@@ -126,6 +128,7 @@ ToManager = Annotated[
     | GetVariable
     | PutVariable
     | GetTaskStates
+    | GetTaskExecutionState
     | GetTICount
     | DeleteVariable
     | GetPrevSuccessfulDagRun
@@ -144,6 +147,7 @@ ToDagProcessor = Annotated[
     | ConnectionResult
     | VariableResult
     | TaskStatesResult
+    | TaskExecutionStateResult
     | PreviousDagRunResult
     | PreviousTIResult
     | PrevSuccessfulDagRunResult
@@ -634,6 +638,12 @@ class DagFileProcessorProcess(WatchedSubprocess):
                 logical_dates=msg.logical_dates,
                 run_ids=msg.run_ids,
                 states=msg.states,
+            )
+        elif isinstance(msg, GetTaskExecutionState):
+            resp = TaskExecutionStateResult(
+                snapshot=self.client.task_instances.get_execution_state(
+                    msg.dag_id, msg.run_id, msg.task_id, msg.map_index
+                )
             )
         elif isinstance(msg, GetTaskStates):
             task_states_map = self.client.task_instances.get_task_states(

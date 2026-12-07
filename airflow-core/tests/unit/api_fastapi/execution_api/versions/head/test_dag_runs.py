@@ -34,6 +34,44 @@ from tests_common.test_utils.db import clear_db_runs
 pytestmark = pytest.mark.db_test
 
 
+class TestLatestSuccessfulDagRun:
+    def teardown_method(self):
+        clear_db_runs()
+
+    def test_orders_by_completion_not_logical_date(self, client, session, dag_maker):
+        with dag_maker(dag_id="barrier", serialized=True, session=session):
+            EmptyOperator(task_id="task")
+        first = dag_maker.create_dagrun(
+            run_id="late_completion",
+            logical_date=timezone.datetime(2025, 1, 1),
+            state=DagRunState.SUCCESS,
+            session=session,
+        )
+        second = dag_maker.create_dagrun(
+            run_id="recent_logical_date",
+            logical_date=timezone.datetime(2025, 1, 2),
+            state=DagRunState.SUCCESS,
+            session=session,
+        )
+        first.end_date = timezone.datetime(2025, 1, 5)
+        second.end_date = timezone.datetime(2025, 1, 3)
+        session.commit()
+        response = client.get("/execution/dag-runs/latest-success", params={"dag_id": "barrier"})
+        assert response.status_code == 200
+        assert response.json() == {"run_id": "late_completion"}
+
+    def test_no_success_returns_none_and_previous_api_has_no_route(self, client):
+        response = client.get("/execution/dag-runs/latest-success", params={"dag_id": "missing"})
+        assert response.status_code == 200
+        assert response.json() == {"run_id": None}
+        response = client.get(
+            "/execution/dag-runs/latest-success",
+            params={"dag_id": "missing"},
+            headers={"Airflow-API-Version": "2026-04-06"},
+        )
+        assert response.status_code == 404
+
+
 class TestDagRunTrigger:
     def setup_method(self):
         clear_db_runs()

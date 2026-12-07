@@ -72,6 +72,8 @@ from airflow.sdk.exceptions import (
 from airflow.sdk.execution_time.callback_runner import create_executable_runner
 from airflow.sdk.execution_time.comms import (
     AssetEventDagRunReferenceResult,
+    CancelChildDagRun,
+    ClaimRayJobExecution,
     CommsDecoder,
     DagResult,
     DagRunStateResult,
@@ -81,13 +83,16 @@ from airflow.sdk.execution_time.comms import (
     GetDag,
     GetDagRunState,
     GetDRCount,
+    GetLatestSuccessfulDagRun,
     GetPreviousDagRun,
     GetPreviousTI,
     GetTaskBreadcrumbs,
+    GetTaskExecutionState,
     GetTaskRescheduleStartDate,
     GetTaskStates,
     GetTICount,
     InactiveAssetsResult,
+    LatestSuccessfulDagRunResult,
     PreviousDagRunResult,
     PreviousTIResult,
     RescheduleTask,
@@ -100,6 +105,7 @@ from airflow.sdk.execution_time.comms import (
     StartupDetails,
     SucceedTask,
     TaskBreadcrumbsResult,
+    TaskExecutionStateResult,
     TaskRescheduleStartDate,
     TaskState,
     TaskStatesResult,
@@ -671,6 +677,48 @@ class RuntimeTaskInstance(TaskInstance):
             assert isinstance(response, DagRunStateResult)
 
         return response.state
+
+    @staticmethod
+    def get_latest_successful_dagrun_id(dag_id: str) -> str | None:
+        """Query latest successful completion through the supervisor API client."""
+        response = SUPERVISOR_COMMS.send(msg=GetLatestSuccessfulDagRun(dag_id=dag_id))
+        if not isinstance(response, LatestSuccessfulDagRunResult):
+            raise TypeError("Unexpected latest successful DagRun response")
+        return response.run_id
+
+    def claim_rayjob_execution(self, execution_key: str, target_fingerprint: str) -> None:
+        """Persist the immutable execution/target binding through the Execution API."""
+        SUPERVISOR_COMMS.send(
+            msg=ClaimRayJobExecution(
+                ti_id=self.id,
+                source_try_number=self.try_number,
+                execution_key=execution_key,
+                target_fingerprint=target_fingerprint,
+            )
+        )
+
+    def request_child_dagrun_cancellation(self, dag_id: str, run_id: str) -> None:
+        """Ask the API to stop a workflow child, with current-attempt validation."""
+        SUPERVISOR_COMMS.send(
+            msg=CancelChildDagRun(
+                ti_id=self.id,
+                source_try_number=self.try_number,
+                dag_id=dag_id,
+                run_id=run_id,
+            )
+        )
+
+    @staticmethod
+    def get_task_execution_state(
+        dag_id: str, run_id: str, task_id: str, map_index: int = -1
+    ) -> dict[str, Any]:
+        """Get the current attempt identity and state through the supervisor API client."""
+        response = SUPERVISOR_COMMS.send(
+            msg=GetTaskExecutionState(dag_id=dag_id, run_id=run_id, task_id=task_id, map_index=map_index)
+        )
+        if not isinstance(response, TaskExecutionStateResult):
+            raise TypeError("Unexpected task execution state response")
+        return response.snapshot
 
     @staticmethod
     def get_dag(dag_id: str) -> DagResult:

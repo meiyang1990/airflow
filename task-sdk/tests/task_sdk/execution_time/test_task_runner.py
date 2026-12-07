@@ -86,6 +86,8 @@ from airflow.sdk.execution_time.comms import (
     AssetEventResult,
     AssetEventsResult,
     BundleInfo,
+    CancelChildDagRun,
+    ClaimRayJobExecution,
     ConnectionResult,
     DagResult,
     DagRunStateResult,
@@ -96,13 +98,16 @@ from airflow.sdk.execution_time.comms import (
     GetDag,
     GetDagRunState,
     GetDRCount,
+    GetLatestSuccessfulDagRun,
     GetPreviousDagRun,
     GetPreviousTI,
+    GetTaskExecutionState,
     GetTaskStates,
     GetTICount,
     GetVariable,
     GetXCom,
     GetXComSequenceSlice,
+    LatestSuccessfulDagRunResult,
     MaskSecret,
     OKResponse,
     PreviousDagRunResult,
@@ -114,6 +119,7 @@ from airflow.sdk.execution_time.comms import (
     SkipDownstreamTasks,
     StartupDetails,
     SucceedTask,
+    TaskExecutionStateResult,
     TaskRescheduleStartDate,
     TaskState,
     TaskStatesResult,
@@ -2460,6 +2466,45 @@ class TestRuntimeTaskInstance:
             msg=GetDagRunState(dag_id="test_dag", run_id="run1"),
         )
         assert state == "running"
+
+    def test_get_task_execution_state(self, mock_supervisor_comms):
+        snapshot = {
+            "ti_id": "ti",
+            "try_number": 2,
+            "state": "running",
+            "retry_eligible": True,
+            "parent_dag_run_state": "failed",
+        }
+        mock_supervisor_comms.send.return_value = TaskExecutionStateResult(snapshot=snapshot)
+        assert RuntimeTaskInstance.get_task_execution_state("dag", "run", "submit", -1) == snapshot
+        mock_supervisor_comms.send.assert_called_once_with(
+            msg=GetTaskExecutionState(dag_id="dag", run_id="run", task_id="submit", map_index=-1)
+        )
+
+    def test_request_child_dagrun_cancellation(self, mock_supervisor_comms):
+        from types import SimpleNamespace
+
+        ti = SimpleNamespace(id=uuid7(), try_number=2)
+        RuntimeTaskInstance.request_child_dagrun_cancellation(ti, "child", "run")
+        mock_supervisor_comms.send.assert_called_once_with(
+            msg=CancelChildDagRun(ti_id=ti.id, source_try_number=2, dag_id="child", run_id="run")
+        )
+
+    def test_claim_rayjob_execution(self, mock_supervisor_comms):
+        from types import SimpleNamespace
+
+        ti = SimpleNamespace(id=uuid7(), try_number=2)
+        RuntimeTaskInstance.claim_rayjob_execution(ti, "a" * 64, "b" * 64)
+        mock_supervisor_comms.send.assert_called_once_with(
+            msg=ClaimRayJobExecution(
+                ti_id=ti.id, source_try_number=2, execution_key="a" * 64, target_fingerprint="b" * 64
+            )
+        )
+
+    def test_latest_successful_dagrun_id(self, mock_supervisor_comms):
+        mock_supervisor_comms.send.return_value = LatestSuccessfulDagRunResult(run_id="success_run")
+        assert RuntimeTaskInstance.get_latest_successful_dagrun_id("barrier") == "success_run"
+        mock_supervisor_comms.send.assert_called_once_with(msg=GetLatestSuccessfulDagRun(dag_id="barrier"))
 
     def test_get_task_states(self, mock_supervisor_comms):
         """Test that get_task_states sends the correct request and returns the states."""

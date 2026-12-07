@@ -67,6 +67,7 @@ from airflow.sdk.execution_time.comms import (
     GetDRCount,
     GetHITLDetailResponse,
     GetPreviousTI,
+    GetTaskExecutionState,
     GetTaskStates,
     GetTICount,
     GetVariable,
@@ -75,6 +76,7 @@ from airflow.sdk.execution_time.comms import (
     OKResponse,
     PutVariable,
     SetXCom,
+    TaskExecutionStateResult,
     TaskStatesResult,
     TICount,
     UpdateHITLDetail,
@@ -286,6 +288,7 @@ ToTriggerRunner = Annotated[
     | VariableResult
     | XComResult
     | DagRunStateResult
+    | TaskExecutionStateResult
     | DRCount
     | TICount
     | TaskStatesResult
@@ -312,6 +315,7 @@ ToTriggerSupervisor = Annotated[
     | GetTICount
     | GetTaskStates
     | GetDagRunState
+    | GetTaskExecutionState
     | GetDRCount
     | GetPreviousTI
     | GetHITLDetailResponse
@@ -525,6 +529,12 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
                 states=msg.states,
             )
             resp = dr_count
+        elif isinstance(msg, GetTaskExecutionState):
+            resp = TaskExecutionStateResult(
+                snapshot=self.client.task_instances.get_execution_state(
+                    msg.dag_id, msg.run_id, msg.task_id, msg.map_index
+                )
+            )
         elif isinstance(msg, GetDagRunState):
             dr_resp = self.client.dag_runs.get_state(msg.dag_id, msg.run_id)
             resp = DagRunStateResult.from_api_response(dr_resp)

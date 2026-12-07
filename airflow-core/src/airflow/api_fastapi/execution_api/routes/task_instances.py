@@ -1221,6 +1221,133 @@ def get_previous_task_instance(
     )
 
 
+@router.get("/execution-state", status_code=status.HTTP_200_OK)
+def get_task_execution_state(
+    dag_id: str,
+    run_id: str,
+    task_id: str,
+    session: SessionDep,
+    map_index: int = -1,
+) -> dict[str, Any]:
+    """Return authoritative identity/state for external workload recovery, including unmapped TIs."""
+    row = session.execute(
+        select(
+            TI.id,
+            TI.try_number,
+            TI.state,
+            TI.max_tries,
+            DR.state.label("dag_run_state"),
+            DR.conf.label("dag_run_conf"),
+        )
+        .join(DR, (TI.dag_id == DR.dag_id) & (TI.run_id == DR.run_id))
+        .where(TI.dag_id == dag_id, TI.run_id == run_id, TI.task_id == task_id, TI.map_index == map_index)
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Task Instance not found")
+    result = {
+        "ti_id": str(row.id),
+        "try_number": row.try_number,
+        "state": row.state,
+        "dag_run_state": row.dag_run_state,
+        "retry_eligible": _is_eligible_to_retry(row.state, row.try_number, row.max_tries),
+    }
+    # Parent state is durable compensation for a lost/early on_kill cancellation.
+    # A running, successful or missing parent never grants stop authority.
+    context = (row.dag_run_conf or {}).get("workflow_context")
+    if isinstance(context, dict):
+        parent_dag_id = context.get("source_workflow_dag_id")
+        parent_run_id = context.get("source_workflow_run_id")
+        if parent_dag_id and parent_run_id:
+            result["parent_dag_run_state"] = session.scalar(
+                select(DR.state).where(DR.dag_id == parent_dag_id, DR.run_id == parent_run_id)
+            )
+    return result
+
+
+@ti_id_router.post("/{task_instance_id}/claim-rayjob-execution", status_code=status.HTTP_204_NO_CONTENT)
+def claim_rayjob_execution(
+    task_instance_id: UUID,
+    source_try_number: int,
+    execution_key: str,
+    target_fingerprint: str,
+    *,
+    session: SessionDep,
+) -> None:
+    """Freeze a run's external workload target before any remote create, across cluster moves."""
+    if any(
+        len(value) != 64 or any(c not in "0123456789abcdef" for c in value)
+        for value in (execution_key, target_fingerprint)
+    ):
+        raise HTTPException(HTTP_422_UNPROCESSABLE_CONTENT, "Execution and target digests must be SHA-256")
+    ti = session.scalar(select(TI).where(TI.id == task_instance_id).with_for_update())
+    if ti is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Task Instance not found")
+    if ti.try_number != source_try_number or ti.state != TaskInstanceState.RUNNING:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Attempt is not current and running")
+    dr = session.scalar(select(DR).where(DR.dag_id == ti.dag_id, DR.run_id == ti.run_id).with_for_update())
+    if dr is None or dr.state != DagRunState.RUNNING:
+        raise HTTPException(status.HTTP_409_CONFLICT, "DagRun is not running")
+    conf = dict(dr.conf or {})
+    bindings = dict(conf.get("_rayjob_recovery_targets") or {})
+    key = json.dumps([ti.task_id, ti.map_index])
+    binding = {"execution_key": execution_key, "target_fingerprint": target_fingerprint}
+    if key in bindings and bindings[key] != binding:
+        raise HTTPException(status.HTTP_409_CONFLICT, "RayJob execution identity/target is already frozen")
+    bindings[key] = binding
+    conf["_rayjob_recovery_targets"] = bindings
+    dr.conf = conf
+
+
+@ti_id_router.post("/{task_instance_id}/cancel-child-run", status_code=status.HTTP_204_NO_CONTENT)
+def cancel_child_dagrun(
+    task_instance_id: UUID,
+    source_try_number: int,
+    dag_id: str,
+    run_id: str,
+    *,
+    session: SessionDep,
+) -> None:
+    """Propagate a confirmed parent run termination without worker database access."""
+    from airflow.models.taskinstance import clear_task_instances
+
+    source = session.scalar(select(TI).where(TI.id == task_instance_id).with_for_update())
+    if source is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Source Task Instance not found")
+    if source.try_number != source_try_number:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Source attempt is no longer current")
+    # SIGTERM alone, including during an API restart, is not cancellation authority.
+    if source.dag_run.state != DagRunState.FAILED:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Parent run termination is not confirmed")
+    child = session.scalar(select(DR).where(DR.dag_id == dag_id, DR.run_id == run_id).with_for_update())
+    if child is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Child DagRun not found")
+    context = (child.conf or {}).get("workflow_context", {})
+    if (
+        context.get("source_workflow_dag_id") != source.dag_id
+        or context.get("source_workflow_run_id") != source.run_id
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "DagRun is not a child of this workflow")
+    if child.state in {DagRunState.SUCCESS, DagRunState.FAILED}:
+        return
+    running = []
+    for ti in child.get_task_instances(session=session):
+        if ti.state in {
+            TaskInstanceState.SUCCESS,
+            TaskInstanceState.FAILED,
+            TaskInstanceState.SKIPPED,
+            TaskInstanceState.UPSTREAM_FAILED,
+            TaskInstanceState.REMOVED,
+        }:
+            continue
+        if ti.state == TaskInstanceState.RUNNING:
+            running.append(ti)
+        else:
+            ti.set_state(TaskInstanceState.FAILED, session=session)
+    if running:
+        clear_task_instances(running, session, dag_run_state=False)
+    child.set_state(DagRunState.FAILED)
+
+
 @router.get("/states", status_code=status.HTTP_200_OK)
 def get_task_instance_states(
     dag_id: str,

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import TYPE_CHECKING
 from unittest import mock
@@ -3146,6 +3147,231 @@ class TestGetPreviousTI:
         data = response.json()
         assert data["run_id"] == "target_run_1"
         assert data["state"] == State.SUCCESS
+
+
+class TestClaimRayJobExecution:
+    def teardown_method(self):
+        clear_db_runs()
+
+    def test_target_is_frozen_across_retries_and_generation_changes(
+        self, client, session, create_task_instance
+    ):
+        ti = create_task_instance(task_id="submit", state=State.RUNNING, dagrun_state=DagRunState.RUNNING)
+        ti.try_number = 1
+        session.commit()
+        path = f"/execution/task-instances/{ti.id}/claim-rayjob-execution"
+        params = {"source_try_number": 1, "execution_key": "a" * 64, "target_fingerprint": "b" * 64}
+        assert client.post(path, params=params).status_code == 204
+        assert client.post(path, params=params).status_code == 204
+        session.refresh(ti)
+        ti.try_number = 2
+        session.commit()
+        assert client.post(path, params=params).status_code == 409
+        params["source_try_number"] = 2
+        assert client.post(path, params=params).status_code == 204
+        assert client.post(path, params={**params, "target_fingerprint": "c" * 64}).status_code == 409
+        assert client.post(path, params={**params, "execution_key": "c" * 64}).status_code == 409
+        session.expire_all()
+        assert ti.dag_run.conf["_rayjob_recovery_targets"][json.dumps([ti.task_id, ti.map_index])] == {
+            "execution_key": "a" * 64,
+            "target_fingerprint": "b" * 64,
+        }
+
+
+class TestCancelChildDagRun:
+    def teardown_method(self):
+        clear_db_runs()
+
+    @pytest.mark.parametrize(
+        ("parent_state", "requested_try", "related", "expected"),
+        [
+            (DagRunState.FAILED, 2, True, 204),
+            (DagRunState.RUNNING, 2, True, 409),
+            (DagRunState.FAILED, 1, True, 409),
+            (DagRunState.FAILED, 2, False, 403),
+        ],
+    )
+    def test_api_owns_cancellation_state_transitions(
+        self, client, session, create_task_instance, dag_maker, parent_state, requested_try, related, expected
+    ):
+        source = create_task_instance(
+            dag_id="parent", task_id="node", state=State.RUNNING, dagrun_state=parent_state
+        )
+        source.try_number = 2
+        with dag_maker(dag_id="child", serialized=True, session=session):
+            EmptyOperator(task_id="running")
+            EmptyOperator(task_id="pending")
+            EmptyOperator(task_id="done")
+        child = dag_maker.create_dagrun(
+            run_id="child_run",
+            state=DagRunState.RUNNING,
+            conf={
+                "workflow_context": {
+                    "source_workflow_dag_id": source.dag_id if related else "unrelated",
+                    "source_workflow_run_id": source.run_id,
+                }
+            },
+            session=session,
+        )
+        original = {"running": State.RUNNING, "pending": State.QUEUED, "done": State.SUCCESS}
+        for ti in child.get_task_instances(session=session):
+            ti.state = original[ti.task_id]
+        session.commit()
+        response = client.post(
+            f"/execution/task-instances/{source.id}/cancel-child-run",
+            params={
+                "source_try_number": requested_try,
+                "dag_id": "child",
+                "run_id": "child_run",
+            },
+        )
+        assert response.status_code == expected
+        session.expire_all()
+        actual = {ti.task_id: ti.state for ti in child.get_task_instances(session=session)}
+        if expected == 204:
+            assert actual == {"running": State.RESTARTING, "pending": State.FAILED, "done": State.SUCCESS}
+            assert child.state == DagRunState.FAILED
+        else:
+            assert actual == original
+            assert child.state == DagRunState.RUNNING
+
+
+class TestGetTaskExecutionState:
+    def teardown_method(self):
+        clear_db_runs()
+
+    @pytest.mark.parametrize(
+        "parent_state", [DagRunState.RUNNING, DagRunState.FAILED, DagRunState.SUCCESS, None]
+    )
+    def test_parent_state_is_available_for_reconciliation(
+        self, client, session, create_task_instance, parent_state
+    ):
+        if parent_state is not None:
+            parent = create_task_instance(
+                dag_id="workflow_parent", task_id="node", state=State.RUNNING, dagrun_state=parent_state
+            )
+            parent_run_id = parent.run_id
+        else:
+            parent_run_id = "missing_parent"
+        child = create_task_instance(
+            dag_id="workflow_child", task_id="submit", state=State.RUNNING, dagrun_state=DagRunState.RUNNING
+        )
+        child.dag_run.conf = {
+            "workflow_context": {
+                "source_workflow_dag_id": "workflow_parent",
+                "source_workflow_run_id": parent_run_id,
+            }
+        }
+        session.commit()
+        response = client.get(
+            "/execution/task-instances/execution-state",
+            params={
+                "dag_id": child.dag_id,
+                "run_id": child.run_id,
+                "task_id": child.task_id,
+                "map_index": -1,
+            },
+        )
+        assert response.status_code == 200
+        assert response.json()["parent_dag_run_state"] == parent_state
+        assert response.json()["state"] == "running"
+        assert response.json()["dag_run_state"] == "running"
+
+    def test_parent_failure_remains_observable_after_early_cancel_was_rejected(
+        self, client, session, create_task_instance
+    ):
+        source = create_task_instance(
+            dag_id="workflow_parent", task_id="node", state=State.RUNNING, dagrun_state=DagRunState.RUNNING
+        )
+        child = create_task_instance(
+            dag_id="workflow_child", task_id="submit", state=State.RUNNING, dagrun_state=DagRunState.RUNNING
+        )
+        child.dag_run.conf = {
+            "workflow_context": {
+                "source_workflow_dag_id": source.dag_id,
+                "source_workflow_run_id": source.run_id,
+            }
+        }
+        session.commit()
+        response = client.post(
+            f"/execution/task-instances/{source.id}/cancel-child-run",
+            params={
+                "source_try_number": source.try_number,
+                "dag_id": child.dag_id,
+                "run_id": child.run_id,
+            },
+        )
+        assert response.status_code == 409
+        session.refresh(source.dag_run)
+        source.dag_run.state = DagRunState.FAILED
+        session.commit()
+        response = client.get(
+            "/execution/task-instances/execution-state",
+            params={
+                "dag_id": child.dag_id,
+                "run_id": child.run_id,
+                "task_id": child.task_id,
+            },
+        )
+        assert response.status_code == 200
+        assert response.json()["parent_dag_run_state"] == "failed"
+        assert response.json()["state"] == "running"
+        assert response.json()["dag_run_state"] == "running"
+
+    @pytest.mark.parametrize("map_index", [-1, 3])
+    def test_exact_identity_and_current_attempt(self, client, session, create_task_instance, map_index):
+        ti = create_task_instance(task_id="recover_ray", state=State.RUNNING, map_index=map_index)
+        ti.try_number = 2
+        ti.max_tries = 4
+        ti.dag_run.state = DagRunState.RUNNING
+        session.commit()
+        response = client.get(
+            "/execution/task-instances/execution-state",
+            params={
+                "dag_id": ti.dag_id,
+                "run_id": ti.run_id,
+                "task_id": ti.task_id,
+                "map_index": map_index,
+            },
+        )
+        assert response.status_code == 200
+        assert response.json() == {
+            "ti_id": str(ti.id),
+            "try_number": 2,
+            "state": "running",
+            "dag_run_state": "running",
+            "retry_eligible": True,
+        }
+
+    def test_missing_is_not_a_terminal_state(self, client):
+        response = client.get(
+            "/execution/task-instances/execution-state",
+            params={
+                "dag_id": "missing",
+                "run_id": "missing",
+                "task_id": "missing",
+                "map_index": -1,
+            },
+        )
+        assert response.status_code == 404
+
+    def test_previous_api_version_does_not_expose_endpoint(self, client):
+        response = client.get(
+            "/execution/task-instances/execution-state",
+            headers={"Airflow-API-Version": "2026-04-06"},
+            params={"dag_id": "dag", "run_id": "test", "task_id": "task"},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.usefixtures("_use_real_jwt_bearer")
+    def test_ingestion_fixed_token_cannot_query_execution_state(self, client):
+        with conf_vars({("api_auth", "ray_dashboard_ingestion_token"): "fixed-test-token"}):
+            response = client.get(
+                "/execution/task-instances/execution-state",
+                headers={"Authorization": "Bearer fixed-test-token"},
+                params={"dag_id": "dag", "run_id": "test", "task_id": "task"},
+            )
+        assert response.status_code == 403
 
 
 class TestGetTaskStates:

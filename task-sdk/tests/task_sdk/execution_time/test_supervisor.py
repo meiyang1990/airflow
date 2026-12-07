@@ -69,6 +69,8 @@ from airflow.sdk.execution_time import ray_dashboard, task_runner
 from airflow.sdk.execution_time.comms import (
     AssetEventsResult,
     AssetResult,
+    CancelChildDagRun,
+    ClaimRayJobExecution,
     CommsDecoder,
     ConnectionResult,
     CreateHITLDetailPayload,
@@ -90,10 +92,12 @@ from airflow.sdk.execution_time.comms import (
     GetDagRunState,
     GetDRCount,
     GetHITLDetailResponse,
+    GetLatestSuccessfulDagRun,
     GetPreviousDagRun,
     GetPreviousTI,
     GetPrevSuccessfulDagRun,
     GetTaskBreadcrumbs,
+    GetTaskExecutionState,
     GetTaskRescheduleStartDate,
     GetTaskStates,
     GetTICount,
@@ -104,6 +108,7 @@ from airflow.sdk.execution_time.comms import (
     GetXComSequenceSlice,
     HITLDetailRequestResult,
     InactiveAssetsResult,
+    LatestSuccessfulDagRunResult,
     MaskSecret,
     OKResponse,
     PreviousDagRunResult,
@@ -124,6 +129,7 @@ from airflow.sdk.execution_time.comms import (
     SkipDownstreamTasks,
     SucceedTask,
     TaskBreadcrumbsResult,
+    TaskExecutionStateResult,
     TaskRescheduleStartDate,
     TaskState,
     TaskStatesResult,
@@ -1568,6 +1574,9 @@ class RequestTestCase:
     mask_secret_args: tuple | None = None
     """Arguments that should be passed to the secret masker for redaction."""
 
+    expected_decoded: Any = None
+    """Explicit wire result when the supervisor wraps a scalar, dict or empty HTTP response."""
+
 
 # Test cases for request handling
 REQUEST_TEST_CASES = [
@@ -2379,6 +2388,60 @@ REQUEST_TEST_CASES = [
         test_id="get_dag_run",
     ),
     RequestTestCase(
+        message=ClaimRayJobExecution(
+            ti_id=TI_ID, source_try_number=2, execution_key="a" * 64, target_fingerprint="b" * 64
+        ),
+        expected_body={"ok": True, "type": "OKResponse"},
+        expected_decoded=OKResponse(ok=True),
+        client_mock=ClientMock(
+            method_path="task_instances.claim_rayjob_execution",
+            args=(TI_ID, 2, "a" * 64, "b" * 64),
+            response=None,
+        ),
+        test_id="claim_rayjob_execution",
+    ),
+    RequestTestCase(
+        message=GetLatestSuccessfulDagRun(dag_id="barrier"),
+        expected_body={"run_id": "success_run", "type": "LatestSuccessfulDagRunResult"},
+        expected_decoded=LatestSuccessfulDagRunResult(run_id="success_run"),
+        client_mock=ClientMock(
+            method_path="dag_runs.get_latest_successful_run_id", args=("barrier",), response="success_run"
+        ),
+        test_id="latest_successful_dagrun_id",
+    ),
+    RequestTestCase(
+        message=CancelChildDagRun(
+            ti_id=TI_ID,
+            source_try_number=2,
+            dag_id="child",
+            run_id="run",
+        ),
+        expected_body={"ok": True, "type": "OKResponse"},
+        client_mock=ClientMock(
+            method_path="task_instances.cancel_child_run",
+            args=(TI_ID, 2, "child", "run"),
+            response=None,
+        ),
+        test_id="cancel_child_run",
+        expected_decoded=OKResponse(ok=True),
+    ),
+    RequestTestCase(
+        message=GetTaskExecutionState(dag_id="dag", run_id="run", task_id="submit", map_index=-1),
+        expected_body={
+            "snapshot": {"ti_id": "ti", "try_number": 2, "state": "running"},
+            "type": "TaskExecutionStateResult",
+        },
+        client_mock=ClientMock(
+            method_path="task_instances.get_execution_state",
+            args=("dag", "run", "submit", -1),
+            response={"ti_id": "ti", "try_number": 2, "state": "running"},
+        ),
+        test_id="get_task_execution_state",
+        expected_decoded=TaskExecutionStateResult(
+            snapshot={"ti_id": "ti", "try_number": 2, "state": "running"}
+        ),
+    ),
+    RequestTestCase(
         message=GetDagRunState(dag_id="test_dag", run_id="test_run"),
         expected_body={"state": "running", "type": "DagRunStateResult"},
         client_mock=ClientMock(
@@ -2857,7 +2920,10 @@ class TestHandleRequest:
 
         if frame.body is not None and client_mock:
             decoder = CommsDecoder(socket=None).body_decoder  # type: ignore[var-annotated, arg-type]
-            assert decoder.validate_python(frame.body) == client_mock.response
+            expected_decoded = (
+                test_case.expected_decoded if test_case.expected_decoded is not None else client_mock.response
+            )
+            assert decoder.validate_python(frame.body) == expected_decoded
 
     @pytest.mark.parametrize(
         "error_type", [httpx.ReadTimeout, httpx.ConnectError, httpx.PoolTimeout, httpx.RemoteProtocolError]

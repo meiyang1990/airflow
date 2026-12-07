@@ -38,9 +38,11 @@ from airflow.api_fastapi.execution_api.versions.v2026_04_06 import (
     MovePreviousRunEndpoint,
     RemoveUpstreamMapIndexesField,
 )
+from airflow.api_fastapi.execution_api.versions.v2026_12_08 import AddTaskExecutionStateEndpoint
 
 bundle = VersionBundle(
     HeadVersion(),
+    Version("2026-12-08", AddTaskExecutionStateEndpoint),
     Version(
         "2026-04-06",
         AddPartitionKeyField,

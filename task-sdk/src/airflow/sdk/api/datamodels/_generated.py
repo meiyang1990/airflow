@@ -27,7 +27,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, RootModel
 
-API_VERSION: Final[str] = "2026-04-06"
+API_VERSION: Final[str] = "2026-12-08"
 
 
 class AssetAliasReferenceAssetEventDagRun(BaseModel):
@@ -203,6 +203,107 @@ class PreviousTIResponse(BaseModel):
     try_number: Annotated[int, Field(title="Try Number")]
     map_index: Annotated[int | None, Field(title="Map Index")] = -1
     duration: Annotated[float | None, Field(title="Duration")] = None
+
+
+class RayDashboardIngestionResponse(BaseModel):
+    """
+    Response for Ray Dashboard ingestion writes.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    dashboard_id: Annotated[str, Field(title="Dashboard Id")]
+    updated_at: Annotated[AwareDatetime, Field(title="Updated At")]
+    snapshots: Annotated[int, Field(title="Snapshots")]
+
+
+class RayDashboardIngestionSectionPayload(BaseModel):
+    """
+    Payload for one Ray Dashboard section ingested by a Ray driver.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    section: Annotated[str, Field(title="Section")]
+    payload: JsonValue | None = None
+    collected_at: Annotated[AwareDatetime | None, Field(title="Collected At")] = None
+    source_status: Annotated[str | None, Field(title="Source Status")] = None
+    source_error: Annotated[str | None, Field(title="Source Error")] = None
+
+
+class RayDashboardMetadataPayload(BaseModel):
+    """
+    Payload for publishing Ray Dashboard metadata.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    dashboard_url: Annotated[str | None, Field(title="Dashboard Url")] = None
+    ray_cluster_id: Annotated[str | None, Field(title="Ray Cluster Id")] = None
+    ray_cluster_name: Annotated[str | None, Field(title="Ray Cluster Name")] = None
+    ray_namespace: Annotated[str | None, Field(title="Ray Namespace")] = None
+    ray_job_id: Annotated[str | None, Field(title="Ray Job Id")] = None
+    ray_submission_id: Annotated[str | None, Field(title="Ray Submission Id")] = None
+    status: Annotated[str | None, Field(title="Status")] = None
+    collector_status: Annotated[str | None, Field(title="Collector Status")] = None
+    collector_error: Annotated[str | None, Field(title="Collector Error")] = None
+    collector_metadata: Annotated[dict[str, Any] | None, Field(title="Collector Metadata")] = None
+
+
+class RayDashboardMetricSamplePayload(BaseModel):
+    """
+    Payload for a directly collected Ray metric sample.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    metric_name: Annotated[str, Field(title="Metric Name")]
+    metric_unit: Annotated[str | None, Field(title="Metric Unit")] = None
+    labels: Annotated[dict[str, Any] | None, Field(title="Labels")] = None
+    value: Annotated[float, Field(title="Value")]
+    sampled_at: Annotated[AwareDatetime, Field(title="Sampled At")]
+
+
+class RayDashboardMetricSamplesPayload(BaseModel):
+    """
+    Payload for publishing a batch of directly collected Ray metric samples.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    samples: Annotated[list[RayDashboardMetricSamplePayload] | None, Field(title="Samples")] = None
+
+
+class RayDashboardSnapshotPayload(BaseModel):
+    """
+    Payload for publishing a Ray Dashboard section snapshot.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    section: Annotated[str, Field(title="Section")]
+    payload: JsonValue | None = None
+    collected_at: Annotated[AwareDatetime | None, Field(title="Collected At")] = None
+    source_status: Annotated[str | None, Field(title="Source Status")] = None
+    source_error: Annotated[str | None, Field(title="Source Error")] = None
+
+
+class RayDashboardWriteResponse(BaseModel):
+    """
+    Response for Ray Dashboard write endpoints.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    dashboard_id: Annotated[str, Field(title="Dashboard Id")]
+    updated_at: Annotated[AwareDatetime, Field(title="Updated At")]
 
 
 class TIDeferredStatePayload(BaseModel):
@@ -564,6 +665,28 @@ class HITLDetailResponse(BaseModel):
 
 class HTTPValidationError(BaseModel):
     detail: Annotated[list[ValidationError] | None, Field(title="Detail")] = None
+
+
+class RayDashboardIngestionPayload(BaseModel):
+    """
+    Payload for ingesting Ray Dashboard snapshots from a Ray driver.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    try_number: Annotated[int, Field(title="Try Number")]
+    dashboard_url: Annotated[str | None, Field(title="Dashboard Url")] = None
+    ray_cluster_id: Annotated[str | None, Field(title="Ray Cluster Id")] = None
+    ray_cluster_name: Annotated[str | None, Field(title="Ray Cluster Name")] = None
+    ray_namespace: Annotated[str | None, Field(title="Ray Namespace")] = None
+    ray_job_id: Annotated[str | None, Field(title="Ray Job Id")] = None
+    ray_submission_id: Annotated[str | None, Field(title="Ray Submission Id")] = None
+    status: Annotated[str | None, Field(title="Status")] = None
+    collector_status: Annotated[str | None, Field(title="Collector Status")] = None
+    collector_error: Annotated[str | None, Field(title="Collector Error")] = None
+    collector_metadata: Annotated[dict[str, Any] | None, Field(title="Collector Metadata")] = None
+    sections: Annotated[list[RayDashboardIngestionSectionPayload] | None, Field(title="Sections")] = None
 
 
 class TITerminalStatePayload(BaseModel):

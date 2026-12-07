@@ -45,6 +45,21 @@ log = logging.getLogger(__name__)
 _USE_SAVED_TRIGGER_CONFIG_KEY = "__airflow_use_saved_trigger_config"
 
 
+@router.get("/latest-success")
+def get_latest_successful_run(dag_id: str, *, session: SessionDep) -> dict[str, str | None]:
+    """Return the latest completed success for a DAG without worker ORM access."""
+    run_id = session.scalar(
+        select(DagRunModel.run_id)
+        .where(
+            DagRunModel.dag_id == dag_id,
+            DagRunModel.state == DagRunState.SUCCESS,
+        )
+        .order_by(DagRunModel.end_date.desc(), DagRunModel.logical_date.desc(), DagRunModel.run_id.desc())
+        .limit(1)
+    )
+    return {"run_id": run_id}
+
+
 @router.only_exists_in_older_versions
 @router.get("/{dag_id}/previous")
 def get_previous_dagrun_compat(

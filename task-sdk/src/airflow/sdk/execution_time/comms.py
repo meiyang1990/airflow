@@ -710,12 +710,28 @@ class DagResult(DagResponse):
         return cls(**dag_response.model_dump(exclude_defaults=True), type="DagResult")
 
 
+class LatestSuccessfulDagRunResult(BaseModel):
+    """Run ID of the latest completed successful run."""
+
+    run_id: str | None
+    type: Literal["LatestSuccessfulDagRunResult"] = "LatestSuccessfulDagRunResult"
+
+
+class TaskExecutionStateResult(BaseModel):
+    """Authoritative task state for recovery of external workloads."""
+
+    snapshot: dict[str, Any]
+    type: Literal["TaskExecutionStateResult"] = "TaskExecutionStateResult"
+
+
 ToTask = Annotated[
     AssetResult
     | AssetEventsResult
     | ConnectionResult
     | DagRunResult
     | DagRunStateResult
+    | TaskExecutionStateResult
+    | LatestSuccessfulDagRunResult
     | DRCount
     | DagResult
     | ErrorResponse
@@ -953,6 +969,43 @@ class GetDagRun(BaseModel):
     type: Literal["GetDagRun"] = "GetDagRun"
 
 
+class GetLatestSuccessfulDagRun(BaseModel):
+    """Query latest successful completion for a DAG."""
+
+    dag_id: str
+    type: Literal["GetLatestSuccessfulDagRun"] = "GetLatestSuccessfulDagRun"
+
+
+class ClaimRayJobExecution(BaseModel):
+    """Freeze an external execution's logical identity and cluster target."""
+
+    ti_id: UUID
+    source_try_number: int
+    execution_key: str
+    target_fingerprint: str
+    type: Literal["ClaimRayJobExecution"] = "ClaimRayJobExecution"
+
+
+class CancelChildDagRun(BaseModel):
+    """Propagate a confirmed workflow termination to its exact child run."""
+
+    ti_id: UUID
+    source_try_number: int
+    dag_id: str
+    run_id: str
+    type: Literal["CancelChildDagRun"] = "CancelChildDagRun"
+
+
+class GetTaskExecutionState(BaseModel):
+    """Request the current identity and state of one exact mapped task instance."""
+
+    dag_id: str
+    run_id: str
+    task_id: str
+    map_index: int = -1
+    type: Literal["GetTaskExecutionState"] = "GetTaskExecutionState"
+
+
 class GetDagRunState(BaseModel):
     dag_id: str
     run_id: str
@@ -1097,6 +1150,10 @@ ToSupervisor = Annotated[
     | GetConnection
     | GetDagRun
     | GetDagRunState
+    | GetTaskExecutionState
+    | CancelChildDagRun
+    | ClaimRayJobExecution
+    | GetLatestSuccessfulDagRun
     | GetDRCount
     | GetDag
     | GetPrevSuccessfulDagRun

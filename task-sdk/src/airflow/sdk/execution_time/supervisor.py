@@ -65,6 +65,8 @@ from airflow.sdk.execution_time import comms
 from airflow.sdk.execution_time.comms import (
     AssetEventsResult,
     AssetResult,
+    CancelChildDagRun,
+    ClaimRayJobExecution,
     ConnectionResult,
     CreateHITLDetailPayload,
     DagResult,
@@ -83,10 +85,12 @@ from airflow.sdk.execution_time.comms import (
     GetDagRun,
     GetDagRunState,
     GetDRCount,
+    GetLatestSuccessfulDagRun,
     GetPreviousDagRun,
     GetPreviousTI,
     GetPrevSuccessfulDagRun,
     GetTaskBreadcrumbs,
+    GetTaskExecutionState,
     GetTaskRescheduleStartDate,
     GetTaskStates,
     GetTICount,
@@ -97,6 +101,7 @@ from airflow.sdk.execution_time.comms import (
     GetXComSequenceSlice,
     HITLDetailRequestResult,
     InactiveAssetsResult,
+    LatestSuccessfulDagRunResult,
     MaskSecret,
     PrevSuccessfulDagRunResult,
     PutVariable,
@@ -114,6 +119,7 @@ from airflow.sdk.execution_time.comms import (
     StartupDetails,
     SucceedTask,
     TaskBreadcrumbsResult,
+    TaskExecutionStateResult,
     TaskState,
     TaskStatesResult,
     ToSupervisor,
@@ -1496,6 +1502,26 @@ class ActivitySubprocess(WatchedSubprocess):
         elif isinstance(msg, GetDagRun):
             dr_resp = self.client.dag_runs.get_detail(msg.dag_id, msg.run_id)
             resp = DagRunResult.from_api_response(dr_resp)
+        elif isinstance(msg, ClaimRayJobExecution):
+            self.client.task_instances.claim_rayjob_execution(
+                msg.ti_id, msg.source_try_number, msg.execution_key, msg.target_fingerprint
+            )
+            resp = comms.OKResponse(ok=True)
+        elif isinstance(msg, GetLatestSuccessfulDagRun):
+            resp = LatestSuccessfulDagRunResult(
+                run_id=self.client.dag_runs.get_latest_successful_run_id(msg.dag_id)
+            )
+        elif isinstance(msg, CancelChildDagRun):
+            self.client.task_instances.cancel_child_run(
+                msg.ti_id, msg.source_try_number, msg.dag_id, msg.run_id
+            )
+            resp = comms.OKResponse(ok=True)
+        elif isinstance(msg, GetTaskExecutionState):
+            resp = TaskExecutionStateResult(
+                snapshot=self.client.task_instances.get_execution_state(
+                    msg.dag_id, msg.run_id, msg.task_id, msg.map_index
+                )
+            )
         elif isinstance(msg, GetDagRunState):
             dr_resp = self.client.dag_runs.get_state(msg.dag_id, msg.run_id)
             resp = DagRunStateResult.from_api_response(dr_resp)

@@ -758,6 +758,66 @@ class TestTaskInstanceOperations:
         )
         assert result.count == 10
 
+    def test_get_execution_state_exact_mapped_identity(self):
+        payload = {
+            "ti_id": "ti",
+            "try_number": 2,
+            "state": "running",
+            "dag_run_state": "running",
+            "retry_eligible": True,
+            "parent_dag_run_state": "failed",
+        }
+
+        def handle_request(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/task-instances/execution-state"
+            assert dict(request.url.params) == {
+                "dag_id": "dag",
+                "run_id": "run",
+                "task_id": "submit",
+                "map_index": "-1",
+            }
+            return httpx.Response(200, json=payload)
+
+        client = make_client(transport=httpx.MockTransport(handle_request))
+        assert client.task_instances.get_execution_state("dag", "run", "submit") == payload
+
+    def test_cancel_child_run_uses_self_route_and_current_attempt(self):
+        ti_id = uuid7()
+
+        def handle_request(request: httpx.Request) -> httpx.Response:
+            assert request.method == "POST"
+            assert request.url.path == f"/task-instances/{ti_id}/cancel-child-run"
+            assert dict(request.url.params) == {"source_try_number": "2", "dag_id": "child", "run_id": "run"}
+            return httpx.Response(204)
+
+        client = make_client(transport=httpx.MockTransport(handle_request))
+        assert client.task_instances.cancel_child_run(ti_id, 2, "child", "run") is None
+
+    def test_claim_rayjob_execution_uses_current_attempt(self):
+        ti_id = uuid7()
+
+        def handle_request(request: httpx.Request) -> httpx.Response:
+            assert request.method == "POST"
+            assert request.url.path == f"/task-instances/{ti_id}/claim-rayjob-execution"
+            assert dict(request.url.params) == {
+                "source_try_number": "2",
+                "execution_key": "a" * 64,
+                "target_fingerprint": "b" * 64,
+            }
+            return httpx.Response(204)
+
+        client = make_client(transport=httpx.MockTransport(handle_request))
+        assert client.task_instances.claim_rayjob_execution(ti_id, 2, "a" * 64, "b" * 64) is None
+
+    def test_latest_successful_run_id(self):
+        def handle_request(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/dag-runs/latest-success"
+            assert dict(request.url.params) == {"dag_id": "barrier"}
+            return httpx.Response(200, json={"run_id": "success_run"})
+
+        client = make_client(transport=httpx.MockTransport(handle_request))
+        assert client.dag_runs.get_latest_successful_run_id("barrier") == "success_run"
+
     def test_get_task_states_basic(self):
         """Test basic get_task_states functionality with just dag_id."""
 

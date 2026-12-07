@@ -364,6 +364,39 @@ class TaskInstanceOperations:
         resp = self.client.get(f"task-instances/previous/{dag_id}/{task_id}", params=params)
         return PreviousTIResult(task_instance=resp.json())
 
+    def get_execution_state(
+        self, dag_id: str, run_id: str, task_id: str, map_index: int = -1
+    ) -> dict[str, Any]:
+        """Get current attempt identity and state without worker metadata database access."""
+        return self.client.get(
+            "task-instances/execution-state",
+            params={"dag_id": dag_id, "run_id": run_id, "task_id": task_id, "map_index": map_index},
+        ).json()
+
+    def cancel_child_run(self, id: uuid.UUID, source_try_number: int, dag_id: str, run_id: str) -> None:
+        """Request propagation of a confirmed workflow run termination."""
+        self.client.post(
+            f"task-instances/{id}/cancel-child-run",
+            params={
+                "source_try_number": source_try_number,
+                "dag_id": dag_id,
+                "run_id": run_id,
+            },
+        )
+
+    def claim_rayjob_execution(
+        self, id: uuid.UUID, source_try_number: int, execution_key: str, target_fingerprint: str
+    ) -> None:
+        """Atomically bind an execution to its target before contacting an external cluster."""
+        self.client.post(
+            f"task-instances/{id}/claim-rayjob-execution",
+            params={
+                "source_try_number": source_try_number,
+                "execution_key": execution_key,
+                "target_fingerprint": target_fingerprint,
+            },
+        )
+
     def get_task_states(
         self,
         dag_id: str,
@@ -725,6 +758,10 @@ class AssetEventOperations:
 
 class DagRunOperations:
     __slots__ = ("client",)
+
+    def get_latest_successful_run_id(self, dag_id: str) -> str | None:
+        """Get the latest success by completion date through the Execution API."""
+        return self.client.get("dag-runs/latest-success", params={"dag_id": dag_id}).json()["run_id"]
 
     def __init__(self, client: Client):
         self.client = client
