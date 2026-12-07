@@ -32,6 +32,7 @@ import time
 import weakref
 from collections import deque
 from collections.abc import Callable, Generator
+from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -143,6 +144,9 @@ if TYPE_CHECKING:
 
 
 __all__ = ["ActivitySubprocess", "WatchedSubprocess", "supervise"]
+
+RayDashboardWrite = RayDashboardMetadata | RayDashboardSnapshot | RayDashboardMetricSamples
+MAX_PENDING_DASHBOARD_REQUESTS = 8
 
 log: FilteringBoundLogger = structlog.get_logger(logger_name="supervisor")
 
@@ -645,28 +649,25 @@ class WatchedSubprocess:
 
             try:
                 self._handle_request(msg, log, request.id)
-            except ServerResponseError as e:
-                error_details = e.response.json() if e.response else None
-                log.error(
-                    "API server error",
-                    status_code=e.response.status_code,
-                    detail=error_details,
-                    message=str(e),
-                )
+            except httpx.HTTPError as e:
+                self._send_api_error(e, request.id, log)
 
-                # Send error response back to task so that the error appears in the task logs
-                self.send_msg(
-                    msg=None,
-                    error=ErrorResponse(
-                        error=ErrorType.API_SERVER_ERROR,
-                        detail={
-                            "status_code": e.response.status_code,
-                            "message": str(e),
-                            "detail": error_details,
-                        },
-                    ),
-                    request_id=request.id,
-                )
+    def _send_api_error(self, exc: Exception, request_id: int, logger: FilteringBoundLogger) -> None:
+        detail: dict[str, object] = {"status_code": None, "message": str(exc)}
+        if isinstance(exc, httpx.HTTPStatusError):
+            detail["status_code"] = exc.response.status_code
+            try:
+                detail["detail"] = exc.response.json()
+            except ValueError:
+                detail["detail"] = exc.response.text[:1000]
+        else:
+            detail["error_type"] = type(exc).__name__
+        logger.error("API server error", **detail)
+        self.send_msg(
+            msg=None,
+            error=ErrorResponse(error=ErrorType.API_SERVER_ERROR, detail=detail),
+            request_id=request_id,
+        )
 
     def _handle_request(self, msg, log: FilteringBoundLogger, req_id: int) -> None:
         raise NotImplementedError()
@@ -987,6 +988,10 @@ class ActivitySubprocess(WatchedSubprocess):
 
     _task_end_time_monotonic: float | None = attrs.field(default=None, init=False)
     _rendered_map_index: str | None = attrs.field(default=None, init=False)
+    _dashboard_request: tuple[int, Future[comms.OKResponse], RayDashboardWrite] | None = attrs.field(
+        default=None, init=False
+    )
+    _dashboard_queue: deque[tuple[int, RayDashboardWrite]] = attrs.field(factory=deque, init=False)
 
     decoder: ClassVar[TypeAdapter[ToSupervisor]] = TypeAdapter(ToSupervisor)
 
@@ -1064,6 +1069,10 @@ class ActivitySubprocess(WatchedSubprocess):
         try:
             self._monitor_subprocess()
         finally:
+            # The daemon worker owns its client and never writes to the task socket.
+            # Do not delay task shutdown waiting for a telemetry retry to finish.
+            self._dashboard_request = None
+            self._dashboard_queue.clear()
             self.selector.close()
 
         # self._monitor_subprocess() will set the exit code when the process has finished
@@ -1114,6 +1123,7 @@ class ActivitySubprocess(WatchedSubprocess):
         - Sends heartbeats to ensure the process is alive and checks if the subprocess has exited.
         """
         while self._exit_code is None or self._open_sockets:
+            self._drain_dashboard_response()
             last_heartbeat_ago = time.monotonic() - self._last_successful_heartbeat
             # Monitor the task to see if it's done. Wait in a syscall (`select`) for as long as possible
             # so we notice the subprocess finishing as quick as we can.
@@ -1125,6 +1135,8 @@ class ActivitySubprocess(WatchedSubprocess):
                     MIN_HEARTBEAT_INTERVAL,
                 ),
             )
+            if self._dashboard_request is not None:
+                max_wait_time = min(max_wait_time, 0.1)
             # Block until events are ready or the timeout is reached
             # This listens for activity (e.g., subprocess output) on registered file objects
             alive = self._service_subprocess(max_wait_time=max_wait_time) is None
@@ -1250,8 +1262,89 @@ class ActivitySubprocess(WatchedSubprocess):
 
         return TaskInstanceState.FAILED
 
+    def _submit_dashboard_request(self, msg: RayDashboardWrite, request_id: int) -> None:
+        pending = len(self._dashboard_queue) + (self._dashboard_request is not None)
+        if pending >= MAX_PENDING_DASHBOARD_REQUESTS:
+            if msg.wait_for_delivery:
+                self.send_msg(
+                    msg=None,
+                    error=ErrorResponse(
+                        error=ErrorType.API_SERVER_ERROR,
+                        detail={"status_code": 429, "message": "Ray Dashboard queue is full"},
+                    ),
+                    request_id=request_id,
+                )
+            else:
+                self.send_msg(comms.OKResponse(ok=False), request_id=request_id)
+            return
+
+        self._dashboard_queue.append((request_id, msg))
+        if not msg.wait_for_delivery:
+            # Acceptance is acknowledged before any HTTP work. An optional write
+            # must not hold the task's shared SDK request lock while the API waits.
+            self.send_msg(comms.OKResponse(ok=True), request_id=request_id)
+        self._start_dashboard_request()
+
+    def _start_dashboard_request(self) -> None:
+        if self._dashboard_request is not None or not self._dashboard_queue:
+            return
+        request_id, msg = self._dashboard_queue.popleft()
+        future: Future[comms.OKResponse] = Future()
+        self._dashboard_request = (request_id, future, msg)
+
+        def publish() -> None:
+            try:
+                with self.client.for_background_requests(retry_requests=msg.wait_for_delivery) as client:
+                    if isinstance(msg, RayDashboardMetadata):
+                        response = client.task_instances.publish_ray_dashboard_metadata(self.id, msg)
+                    elif isinstance(msg, RayDashboardSnapshot):
+                        response = client.task_instances.publish_ray_dashboard_snapshot(self.id, msg)
+                    else:
+                        response = client.task_instances.publish_ray_dashboard_metric_samples(self.id, msg)
+                future.set_result(response)
+            except Exception as exc:
+                future.set_exception(exc)
+
+        try:
+            threading.Thread(target=publish, name="ray-dashboard-publisher", daemon=True).start()
+        except Exception as exc:
+            future.set_exception(exc)
+
+    def _drain_dashboard_response(self) -> None:
+        if self._exit_code is not None:
+            self._dashboard_request = None
+            self._dashboard_queue.clear()
+            return
+        if self._dashboard_request is None:
+            return
+        request_id, future, msg = self._dashboard_request
+        if not future.done():
+            return
+        self._dashboard_request = None
+        # Only the supervisor thread writes protocol frames; the HTTP worker cannot
+        # interleave them with heartbeat-driven termination or another SDK response.
+        with suppress(BrokenPipeError, ConnectionResetError):
+            try:
+                response = future.result()
+            except Exception as exc:
+                if msg.wait_for_delivery:
+                    self._send_api_error(exc, request_id, log)
+                else:
+                    log.warning(
+                        "Ray Dashboard write failed; ignored",
+                        error_type=type(exc).__name__,
+                        message=str(exc)[:1000],
+                        section=msg.type,
+                    )
+            else:
+                if msg.wait_for_delivery:
+                    self.send_msg(response, request_id=request_id)
+        self._start_dashboard_request()
+
     def _handle_request(self, msg: ToSupervisor, log: FilteringBoundLogger, req_id: int):
-        if isinstance(msg, MaskSecret):
+        if isinstance(
+            msg, (MaskSecret, RayDashboardMetadata, RayDashboardSnapshot, RayDashboardMetricSamples)
+        ):
             log.debug("Received message from task runner (body omitted)", msg=type(msg))
         else:
             log.debug("Received message from task runner", msg=msg)
@@ -1461,12 +1554,9 @@ class ActivitySubprocess(WatchedSubprocess):
             inactive_assets_resp = self.client.task_instances.validate_inlets_and_outlets(msg.ti_id)
             resp = InactiveAssetsResult.from_inactive_assets_response(inactive_assets_resp)
             dump_opts = {"exclude_unset": True}
-        elif isinstance(msg, RayDashboardMetadata):
-            resp = self.client.task_instances.publish_ray_dashboard_metadata(self.id, msg)
-        elif isinstance(msg, RayDashboardSnapshot):
-            resp = self.client.task_instances.publish_ray_dashboard_snapshot(self.id, msg)
-        elif isinstance(msg, RayDashboardMetricSamples):
-            resp = self.client.task_instances.publish_ray_dashboard_metric_samples(self.id, msg)
+        elif isinstance(msg, (RayDashboardMetadata, RayDashboardSnapshot, RayDashboardMetricSamples)):
+            self._submit_dashboard_request(msg, req_id)
+            return
         elif isinstance(msg, ResendLoggingFD):
             # We need special handling here!
             if send_fds is not None:
@@ -1581,9 +1671,23 @@ class InProcessTestSupervisor(ActivitySubprocess):
     stdin: socket = attrs.field(init=False)
 
     class _Client(Client):
-        def request(self, *args, **kwargs):
-            # Bypass the tenacity retries!
-            return super().request.__wrapped__(self, *args, **kwargs)  # type: ignore[attr-defined]
+        def __init__(self, **kwargs):
+            kwargs["retry_requests"] = False
+            super().__init__(**kwargs)
+
+    def _submit_dashboard_request(self, msg: RayDashboardWrite, request_id: int) -> None:
+        # dag.test() has no independent supervisor loop or HTTP transport. Do not
+        # run optional writes inline or leave an unanswered SDK message behind.
+        if not msg.wait_for_delivery:
+            self.send_msg(comms.OKResponse(ok=False), request_id=request_id)
+            return
+        if isinstance(msg, RayDashboardMetadata):
+            response = self.client.task_instances.publish_ray_dashboard_metadata(self.id, msg)
+        elif isinstance(msg, RayDashboardSnapshot):
+            response = self.client.task_instances.publish_ray_dashboard_snapshot(self.id, msg)
+        else:
+            response = self.client.task_instances.publish_ray_dashboard_metric_samples(self.id, msg)
+        self.send_msg(response, request_id=request_id)
 
     def _check_subprocess_exit(
         self, raise_on_timeout: bool = False, expect_signal: None | int = None

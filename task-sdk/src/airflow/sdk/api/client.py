@@ -23,7 +23,7 @@ import sys
 import uuid
 from functools import cache
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import certifi
 import httpx
@@ -406,7 +406,7 @@ class TaskInstanceOperations:
         """Publish Ray Dashboard metadata via the API server."""
         self.client.put(
             f"task-instances/{id}/ray-dashboard",
-            content=msg.model_dump_json(exclude={"type"}, exclude_unset=True),
+            content=msg.model_dump_json(exclude={"type", "wait_for_delivery"}, exclude_unset=True),
         )
         return OKResponse(ok=True)
 
@@ -414,7 +414,7 @@ class TaskInstanceOperations:
         """Publish a Ray Dashboard section snapshot via the API server."""
         self.client.post(
             f"task-instances/{id}/ray-dashboard/snapshots",
-            content=msg.model_dump_json(exclude={"type"}, exclude_unset=True),
+            content=msg.model_dump_json(exclude={"type", "wait_for_delivery"}, exclude_unset=True),
         )
         return OKResponse(ok=True)
 
@@ -424,7 +424,7 @@ class TaskInstanceOperations:
         """Publish Ray Dashboard metric samples via the API server."""
         self.client.post(
             f"task-instances/{id}/ray-dashboard/metrics",
-            content=msg.model_dump_json(exclude={"type"}, exclude_unset=True),
+            content=msg.model_dump_json(exclude={"type", "wait_for_delivery"}, exclude_unset=True),
         )
         return OKResponse(ok=True)
 
@@ -956,7 +956,15 @@ class Client(httpx.Client):
             ctx.load_verify_locations(ca_path)
         return ctx
 
-    def __init__(self, *, base_url: str | None, dry_run: bool = False, token: str, **kwargs: Any):
+    def __init__(
+        self,
+        *,
+        base_url: str | None,
+        dry_run: bool = False,
+        token: str,
+        retry_requests: bool = True,
+        **kwargs: Any,
+    ):
         if (not base_url) ^ dry_run:
             raise ValueError(f"Can only specify one of {base_url=} or {dry_run=}")
         auth = BearerAuth(token)
@@ -980,6 +988,10 @@ class Client(httpx.Client):
         # Set timeout if not explicitly provided
         kwargs.setdefault("timeout", API_TIMEOUT)
 
+        # A telemetry request must not occupy the heartbeat client's connection pool.
+        self._background_client_kwargs = {key: value for key, value in kwargs.items() if key != "base_url"}
+        self._dry_run = dry_run
+        self._retry_requests = retry_requests
         pyver = f"{'.'.join(map(str, sys.version_info[:3]))}"
         super().__init__(
             auth=auth,
@@ -991,18 +1003,28 @@ class Client(httpx.Client):
             **kwargs,
         )
 
+    def for_background_requests(self, *, retry_requests: bool = True) -> Client:
+        """Create an independently owned client with the current task credential."""
+        transports = [self._background_client_kwargs.get("transport")]
+        transports.extend((self._background_client_kwargs.get("mounts") or {}).values())
+        if any(
+            transport is not None and not isinstance(transport, httpx.MockTransport)
+            for transport in transports
+        ):
+            raise ValueError("Cannot share a custom HTTP transport with background telemetry")
+        return Client(
+            base_url=None if self._dry_run else str(self.base_url),
+            dry_run=self._dry_run,
+            token=cast("BearerAuth", self.auth).token,
+            retry_requests=retry_requests,
+            **self._background_client_kwargs,
+        )
+
     def _update_auth(self, response: httpx.Response):
         if new_token := response.headers.get("Refreshed-API-Token"):
             log.debug("Execution API issued us a refreshed Task token")
             self.auth = BearerAuth(new_token)
 
-    @retry(
-        retry=retry_if_exception(_should_retry_api_request),
-        stop=stop_after_attempt(API_RETRIES),
-        wait=wait_random_exponential(min=API_RETRY_WAIT_MIN, max=API_RETRY_WAIT_MAX),
-        before_sleep=before_log(log, logging.WARNING),
-        reraise=True,
-    )
     def request(self, *args, **kwargs):
         """Implement a convenience for httpx.Client.request with a retry layer."""
         # Set content type as convenience if not already set
@@ -1011,6 +1033,18 @@ class Client(httpx.Client):
         ):
             kwargs["headers"] = {"content-type": "application/json"}
 
+        if self._retry_requests:
+            return self._request_with_retries(*args, **kwargs)
+        return super().request(*args, **kwargs)
+
+    @retry(
+        retry=retry_if_exception(_should_retry_api_request),
+        stop=stop_after_attempt(API_RETRIES),
+        wait=wait_random_exponential(min=API_RETRY_WAIT_MIN, max=API_RETRY_WAIT_MAX),
+        before_sleep=before_log(log, logging.WARNING),
+        reraise=True,
+    )
+    def _request_with_retries(self, *args, **kwargs):
         return super().request(*args, **kwargs)
 
     # We "group" or "namespace" operations by what they operate on, rather than a flat namespace with all

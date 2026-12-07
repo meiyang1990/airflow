@@ -20,6 +20,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 import httpx
+import pytest
 
 from airflow.sdk import timezone
 from airflow.sdk.execution_time import ray_dashboard, task_runner
@@ -49,6 +50,7 @@ def test_publish_metadata_uses_supervisor_comms(monkeypatch):
             dashboard_url="https://ray.example",
             ray_cluster_name="ray-cluster",
             collector_status="ok",
+            wait_for_delivery=False,
         )
     )
 
@@ -73,6 +75,7 @@ def test_publish_snapshot_uses_supervisor_comms(monkeypatch):
             payload={"running": 1},
             collected_at=collected_at,
             source_status="ok",
+            wait_for_delivery=False,
         )
     )
 
@@ -93,7 +96,24 @@ def test_publish_metric_samples_uses_supervisor_comms(monkeypatch):
     result = ray_dashboard.publish_metric_samples(samples=[sample])
 
     assert result == OKResponse(ok=True)
-    comms.send.assert_called_once_with(RayDashboardMetricSamples(samples=[sample]))
+    comms.send.assert_called_once_with(RayDashboardMetricSamples(samples=[sample], wait_for_delivery=False))
+
+
+@pytest.mark.parametrize("wait_for_delivery", [False, True])
+def test_optional_publish_suppresses_sdk_errors_unless_delivery_is_requested(monkeypatch, wait_for_delivery):
+    comms = MagicMock(spec=task_runner.CommsDecoder)
+    comms.send.side_effect = RuntimeError("SDK unavailable")
+    monkeypatch.setattr(task_runner, "SUPERVISOR_COMMS", comms, raising=False)
+    if wait_for_delivery:
+        with pytest.raises(RuntimeError, match="SDK unavailable"):
+            ray_dashboard.publish_metadata(wait_for_delivery=True)
+    else:
+        assert ray_dashboard.publish_metadata() == OKResponse(ok=False)
+
+
+def test_optional_publish_without_supervisor_does_not_fail(monkeypatch):
+    monkeypatch.delattr(task_runner, "SUPERVISOR_COMMS", raising=False)
+    assert ray_dashboard.publish_metadata() == OKResponse(ok=False)
 
 
 def test_parse_prometheus_metric_samples_collects_all_finite_samples_by_default():

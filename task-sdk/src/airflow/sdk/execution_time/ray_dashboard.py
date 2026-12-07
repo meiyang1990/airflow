@@ -26,6 +26,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import httpx
+import structlog
 
 from airflow.sdk.execution_time.comms import (
     OKResponse,
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
 
 
 RAY_DASHBOARD_MAX_METRIC_BATCH_SIZE = 1000
+log = structlog.get_logger(__name__)
 
 _PROMETHEUS_SAMPLE_RE = re.compile(
     r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(?P<labels>.*)\})?\s+"
@@ -51,9 +53,15 @@ _PROMETHEUS_SAMPLE_RE = re.compile(
 
 
 def _send_to_supervisor(message) -> OKResponse:
-    from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+    try:
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
 
-    response = SUPERVISOR_COMMS.send(message)
+        response = SUPERVISOR_COMMS.send(message)
+    except Exception as exc:
+        if message.wait_for_delivery:
+            raise
+        log.warning("Ray Dashboard publish unavailable; ignored", error_type=type(exc).__name__)
+        return OKResponse(ok=False)
     if isinstance(response, OKResponse):
         return response
     return OKResponse(ok=True)
@@ -71,8 +79,9 @@ def publish_metadata(
     collector_status: str | None = None,
     collector_error: str | None = None,
     collector_metadata: dict[str, JsonValue] | None = None,
+    wait_for_delivery: bool = False,
 ) -> OKResponse:
-    """Publish Ray Dashboard metadata for the current task instance attempt."""
+    """Enqueue optional metadata; opt into waiting to observe delivery errors."""
     return _send_to_supervisor(
         RayDashboardMetadata(
             dashboard_url=dashboard_url,
@@ -85,6 +94,7 @@ def publish_metadata(
             collector_status=collector_status,
             collector_error=collector_error,
             collector_metadata=collector_metadata,
+            wait_for_delivery=wait_for_delivery,
         )
     )
 
@@ -96,8 +106,9 @@ def publish_snapshot(
     collected_at: datetime | None = None,
     source_status: str | None = None,
     source_error: str | None = None,
+    wait_for_delivery: bool = False,
 ) -> OKResponse:
-    """Publish a bounded Ray Dashboard section snapshot."""
+    """Enqueue an optional snapshot without waiting for the HTTP write by default."""
     return _send_to_supervisor(
         RayDashboardSnapshot(
             section=section,
@@ -105,13 +116,20 @@ def publish_snapshot(
             collected_at=collected_at,
             source_status=source_status,
             source_error=source_error,
+            wait_for_delivery=wait_for_delivery,
         )
     )
 
 
-def publish_metric_samples(*, samples: Sequence[RayDashboardMetricSample]) -> OKResponse:
-    """Publish a bounded batch of directly collected Ray metric samples."""
-    return _send_to_supervisor(RayDashboardMetricSamples(samples=list(samples)))
+def publish_metric_samples(
+    *,
+    samples: Sequence[RayDashboardMetricSample],
+    wait_for_delivery: bool = False,
+) -> OKResponse:
+    """Enqueue metrics; ``ok`` reports acceptance unless delivery is explicitly awaited."""
+    return _send_to_supervisor(
+        RayDashboardMetricSamples(samples=list(samples), wait_for_delivery=wait_for_delivery)
+    )
 
 
 def parse_prometheus_metric_samples(
@@ -153,7 +171,9 @@ def parse_prometheus_metric_samples(
             RayDashboardMetricSample(
                 metric_name=metric_name,
                 metric_unit=metric_units.get(metric_name),
-                labels=_parse_prometheus_labels(labels_text) if labels_text else None,
+                labels={key: value for key, value in _parse_prometheus_labels(labels_text).items()}
+                if labels_text
+                else None,
                 value=value,
                 sampled_at=sample_time,
             )

@@ -31,7 +31,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -48,6 +48,7 @@ from airflow.models.asset import AssetActive, AssetAliasModel, AssetEvent, Asset
 from airflow.models.log import Log
 from airflow.models.ray_dashboard import (
     RAY_DASHBOARD_PROGRESS_MAX_STAGE_SUMMARIES,
+    RayDashboardMetricSample,
     RayDashboardSnapshot,
     get_ray_dashboard_task_instance,
 )
@@ -179,6 +180,25 @@ def _set_ray_dashboard_ingestion_token(exec_app, ti, **claim_overrides):
 class TestRayDashboardIngestion:
     def teardown_method(self):
         clear_db_runs()
+
+    def test_metric_post_retries_do_not_duplicate_samples(self, client, session, create_task_instance):
+        ti = create_task_instance(task_id="retry_ray_metrics", state=State.RUNNING)
+        session.commit()
+        payload = {
+            "samples": [
+                {
+                    "metric_name": "ray_tasks",
+                    "value": 19,
+                    "sampled_at": "2026-12-07T08:25:24Z",
+                    "labels": {"Name": f"worker-{index}", "State": "RUNNING"},
+                }
+                for index in range(802)
+            ]
+        }
+        for _ in range(5):
+            response = client.post(f"/execution/task-instances/{ti.id}/ray-dashboard/metrics", json=payload)
+            assert response.status_code == 201, response.json()
+        assert session.scalar(select(func.count()).select_from(RayDashboardMetricSample)) == 802
 
     @pytest.mark.usefixtures("_use_real_jwt_bearer")
     @pytest.mark.parametrize("section", ["jobs", "progress"])

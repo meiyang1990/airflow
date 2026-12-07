@@ -17,8 +17,12 @@
 # under the License.
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import pytest
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, inspect, select
+from sqlalchemy.orm import Session
 
 from airflow._shared.timezones import timezone
 from airflow.models.ray_dashboard import (
@@ -34,6 +38,8 @@ from airflow.models.ray_dashboard import (
     upsert_ray_dashboard_task_instance,
 )
 from airflow.providers.standard.operators.empty import EmptyOperator
+
+from tests_common.test_utils.asserts import assert_queries_count
 
 pytestmark = pytest.mark.db_test
 
@@ -130,6 +136,114 @@ def test_try_numbers_are_separate(session, task_instance):
         ).ray_job_id
         == "ray-job-try-2"
     )
+
+
+def test_dashboard_lookup_does_not_load_history(session, task_instance):
+    keys = dict(
+        dag_id=task_instance.dag_id,
+        run_id=task_instance.run_id,
+        task_id=task_instance.task_id,
+        map_index=task_instance.map_index,
+        try_number=task_instance.try_number,
+    )
+    dashboard = upsert_ray_dashboard_task_instance(**keys, session=session)
+    session.flush()
+    session.add_all(
+        RayDashboardSnapshot(dashboard_id=dashboard.id, section=f"history-{i}", payload={"value": i})
+        for i in range(100)
+    )
+    session.commit()
+    session.expunge_all()
+
+    with assert_queries_count(1, session=session):
+        dashboard = upsert_ray_dashboard_task_instance(**keys, status="RUNNING", session=session)
+    assert "snapshots" in inspect(dashboard).unloaded
+    assert not any(isinstance(obj, RayDashboardSnapshot) for obj in session.identity_map.values())
+    session.flush()
+    assert session.scalar(select(func.count()).select_from(RayDashboardSnapshot)) == 100
+
+
+def test_metric_retries_are_idempotent(session, task_instance):
+    dashboard = upsert_ray_dashboard_task_instance(
+        dag_id=task_instance.dag_id,
+        run_id=task_instance.run_id,
+        task_id=task_instance.task_id,
+        map_index=task_instance.map_index,
+        try_number=task_instance.try_number,
+        session=session,
+    )
+    sample = {
+        "metric_name": "ray_tasks",
+        "labels": {"Name": "worker", "State": "RUNNING"},
+        "sampled_at": timezone.parse("2026-12-07T08:25:24Z"),
+        "value": 19.0,
+    }
+    for _ in range(5):
+        # Also deduplicate repeated samples inside a batch.
+        add_ray_dashboard_metric_samples(dashboard=dashboard, samples=[sample, sample], session=session)
+        session.flush()
+    assert session.scalar(select(func.count()).select_from(RayDashboardMetricSample)) == 1
+
+    reordered = {**sample, "labels": {"State": "RUNNING", "Name": "worker"}, "metric_unit": None}
+    reordered["sampled_at"] = timezone.parse("2026-12-07T16:25:24+08:00")
+    add_ray_dashboard_metric_samples(dashboard=dashboard, samples=[reordered], session=session)
+    session.flush()
+    assert session.scalar(select(func.count()).select_from(RayDashboardMetricSample)) == 1
+
+    distinct = [
+        {**sample, "sampled_at": timezone.parse("2026-12-07T08:25:25Z")},
+        {**sample, "value": 20.0},
+        {**sample, "labels": {"Name": "another_worker", "State": "RUNNING"}},
+        {**sample, "metric_unit": "count"},
+    ]
+    add_ray_dashboard_metric_samples(dashboard=dashboard, samples=distinct, session=session)
+    session.flush()
+    assert session.scalar(select(func.count()).select_from(RayDashboardMetricSample)) == 5
+
+    second_attempt = upsert_ray_dashboard_task_instance(
+        dag_id=task_instance.dag_id,
+        run_id=task_instance.run_id,
+        task_id=task_instance.task_id,
+        map_index=task_instance.map_index,
+        try_number=task_instance.try_number + 1,
+        session=session,
+    )
+    add_ray_dashboard_metric_samples(dashboard=second_attempt, samples=[sample], session=session)
+    session.flush()
+    assert session.scalar(select(func.count()).select_from(RayDashboardMetricSample)) == 6
+
+
+@pytest.mark.backend("postgres", "mysql")
+def test_concurrent_metric_retries_are_idempotent(session, task_instance):
+    dashboard = upsert_ray_dashboard_task_instance(
+        dag_id=task_instance.dag_id,
+        run_id=task_instance.run_id,
+        task_id=task_instance.task_id,
+        map_index=task_instance.map_index,
+        try_number=task_instance.try_number,
+        session=session,
+    )
+    session.flush()
+    dashboard_id = dashboard.id
+    session.commit()
+    engine = session.get_bind()
+    ready = Barrier(2)
+    sample = {"metric_name": "ray_tasks", "value": 19.0, "sampled_at": timezone.utcnow()}
+
+    def retry():
+        with Session(bind=engine) as independent:
+            target = independent.get(RayDashboardTaskInstance, dashboard_id)
+            ready.wait(timeout=10)
+            result = add_ray_dashboard_metric_samples(dashboard=target, samples=[sample], session=independent)
+            sample_id = result[0].id
+            independent.commit()
+            return sample_id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(retry)
+        second = pool.submit(retry)
+        assert first.result(timeout=20) == second.result(timeout=20)
+    assert session.scalar(select(func.count()).select_from(RayDashboardMetricSample)) == 1
 
 
 @pytest.mark.parametrize(

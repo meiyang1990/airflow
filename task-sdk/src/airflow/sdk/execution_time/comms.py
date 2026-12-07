@@ -886,6 +886,7 @@ class RayDashboardMetadata(BaseModel):
     collector_status: str | None = None
     collector_error: str | None = None
     collector_metadata: dict[str, JsonValue] | None = None
+    wait_for_delivery: bool = True
     type: Literal["RayDashboardMetadata"] = "RayDashboardMetadata"
 
 
@@ -897,6 +898,7 @@ class RayDashboardSnapshot(BaseModel):
     collected_at: AwareDatetime | None = None
     source_status: str | None = None
     source_error: str | None = None
+    wait_for_delivery: bool = True
     type: Literal["RayDashboardSnapshot"] = "RayDashboardSnapshot"
 
 
@@ -914,6 +916,7 @@ class RayDashboardMetricSamples(BaseModel):
     """Publish a bounded batch of directly collected Ray metric samples."""
 
     samples: list[RayDashboardMetricSample]
+    wait_for_delivery: bool = True
     type: Literal["RayDashboardMetricSamples"] = "RayDashboardMetricSamples"
 
 

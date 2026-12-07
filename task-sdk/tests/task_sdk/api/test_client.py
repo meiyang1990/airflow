@@ -67,6 +67,77 @@ if TYPE_CHECKING:
 
 
 class TestClient:
+    def test_background_client_has_independent_connection_pool(self):
+        client = Client(
+            base_url="http://server/execution/",
+            token="initial-token",
+            timeout=7,
+            limits=httpx.Limits(max_connections=1),
+        )
+        client._update_auth(httpx.Response(200, headers={"Refreshed-API-Token": "refreshed-token"}))
+        try:
+            with client.for_background_requests() as background:
+                assert background._transport is not client._transport
+                assert background.base_url == client.base_url
+                assert background.timeout == client.timeout
+                assert background.auth.token == "refreshed-token"
+            assert not client.is_closed
+        finally:
+            client.close()
+
+    def test_background_client_preserves_dry_run(self):
+        with make_client_w_dry_run() as client:
+            with client.for_background_requests() as background:
+                assert background.get("/test").status_code == 200
+
+    def test_best_effort_background_request_does_not_retry(self):
+        requests = []
+
+        def unavailable(request):
+            requests.append(request)
+            raise httpx.ReadTimeout("unavailable", request=request)
+
+        with make_client(httpx.MockTransport(unavailable)) as client:
+            with client.for_background_requests(retry_requests=False) as background:
+                with pytest.raises(httpx.ReadTimeout):
+                    background.get("/metrics")
+        assert len(requests) == 1
+
+    def test_custom_transport_is_not_shared_or_closed_by_telemetry(self):
+        transport = mock.Mock(spec=httpx.BaseTransport)
+        client = Client(base_url="http://server/", token="", transport=transport)
+        try:
+            with pytest.raises(ValueError, match="custom HTTP transport"):
+                client.for_background_requests()
+            transport.close.assert_not_called()
+            assert not client.is_closed
+        finally:
+            client.close()
+
+    @pytest.mark.parametrize(
+        ("message", "method"),
+        [
+            (RayDashboardMetadata(wait_for_delivery=False), "publish_ray_dashboard_metadata"),
+            (RayDashboardSnapshot(section="jobs", wait_for_delivery=False), "publish_ray_dashboard_snapshot"),
+            (
+                RayDashboardMetricSamples(samples=[], wait_for_delivery=False),
+                "publish_ray_dashboard_metric_samples",
+            ),
+        ],
+    )
+    def test_dashboard_delivery_mode_is_not_sent_to_execution_api(self, message, method):
+        requests = []
+
+        def accepted(request):
+            requests.append(request)
+            assert "wait_for_delivery" not in json.loads(request.content)
+            assert "type" not in json.loads(request.content)
+            return httpx.Response(200)
+
+        with make_client(httpx.MockTransport(accepted)) as client:
+            assert getattr(client.task_instances, method)(uuid7(), message) == OKResponse(ok=True)
+        assert len(requests) == 1
+
     @pytest.mark.parametrize(
         ("path", "json_response"),
         [

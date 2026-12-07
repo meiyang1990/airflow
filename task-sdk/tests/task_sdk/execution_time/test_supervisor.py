@@ -27,6 +27,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -64,7 +65,7 @@ from airflow.sdk.api.datamodels._generated import (
     TaskInstanceState,
 )
 from airflow.sdk.exceptions import AirflowRuntimeError, ErrorType, TaskAlreadyRunningError
-from airflow.sdk.execution_time import task_runner
+from airflow.sdk.execution_time import ray_dashboard, task_runner
 from airflow.sdk.execution_time.comms import (
     AssetEventsResult,
     AssetResult,
@@ -574,6 +575,154 @@ class TestWatchedSubprocess:
         assert spy.called_with(ti_id, pid=proc.pid)  # noqa: PGH005
         # The exact number we get will depend on timing behaviour, so be a little lenient
         assert 1 <= len(spy.calls) <= 4
+
+    @pytest.mark.parametrize(
+        ("message", "method"),
+        [
+            (RayDashboardMetadata(), "publish_ray_dashboard_metadata"),
+            (RayDashboardSnapshot(section="jobs"), "publish_ray_dashboard_snapshot"),
+            (RayDashboardMetricSamples(samples=[]), "publish_ray_dashboard_metric_samples"),
+        ],
+    )
+    @pytest.mark.parametrize("timeout", [False, True])
+    def test_heartbeats_continue_during_dashboard_request(
+        self, monkeypatch, make_ti_context_dict, timeout, message, method
+    ):
+        """Exercise the real monitor loop while the task awaits a slow telemetry response."""
+        monkeypatch.setattr("airflow.sdk.execution_time.supervisor.MIN_HEARTBEAT_INTERVAL", 0.02)
+        entered = threading.Event()
+        release = threading.Event()
+        heartbeats = []
+
+        def handle_request(request):
+            if request.url.path.endswith("/run"):
+                return httpx.Response(200, json=make_ti_context_dict())
+            if request.url.path.endswith("/heartbeat") and entered.is_set():
+                heartbeats.append(time.monotonic())
+                if len(heartbeats) >= 2:
+                    release.set()
+            return httpx.Response(204)
+
+        client = make_client(httpx.MockTransport(handle_request))
+
+        def slow_publish(operations, ti_id, msg):
+            assert operations.client is not client
+            entered.set()
+            assert release.wait(5), "metric request blocked heartbeat processing"
+            if timeout:
+                raise httpx.ReadTimeout("metric request timed out")
+            return OKResponse(ok=True)
+
+        monkeypatch.setattr(sdk_client.TaskInstanceOperations, method, slow_publish)
+
+        def subprocess_main():
+            decoder = CommsDecoder()
+            decoder._get_response()
+            if timeout:
+                with pytest.raises(AirflowRuntimeError) as exc_info:
+                    decoder.send(message)
+                assert exc_info.value.error.error == ErrorType.API_SERVER_ERROR
+                assert exc_info.value.error.detail["error_type"] == "ReadTimeout"
+            else:
+                assert decoder.send(message).ok
+
+        proc = ActivitySubprocess.start(
+            dag_rel_path=os.devnull,
+            bundle_info=FAKE_BUNDLE,
+            what=TaskInstance(
+                id=TI_ID,
+                task_id="metrics",
+                dag_id="dashboard",
+                run_id="run",
+                try_number=1,
+                dag_version_id=uuid7(),
+            ),
+            client=client,
+            target=subprocess_main,
+        )
+        try:
+            assert proc.wait() == 0
+            assert len(heartbeats) >= 2
+            assert proc._dashboard_request is None
+        finally:
+            release.set()
+            client.close()
+
+    @pytest.mark.parametrize("kind", ["metadata", "snapshot", "metric_samples"])
+    @pytest.mark.parametrize("error_type", [httpx.ReadTimeout, ValueError])
+    def test_default_dashboard_write_does_not_block_business_or_task_exit(
+        self, monkeypatch, make_ti_context_dict, kind, error_type
+    ):
+        entered = threading.Event()
+        release = threading.Event()
+        business = threading.Event()
+        finished = threading.Event()
+
+        def handle_request(request):
+            if request.url.path.endswith("/run"):
+                return httpx.Response(200, json=make_ti_context_dict())
+            if "/variables/" in request.url.path:
+                assert entered.wait(2)
+                assert not release.is_set()
+                business.set()
+                return httpx.Response(200, json={"key": "business", "value": "continues"})
+            return httpx.Response(204)
+
+        client = make_client(httpx.MockTransport(handle_request))
+
+        def blocked_write(operations, ti_id, msg):
+            assert operations.client is not client
+            entered.set()
+            try:
+                assert release.wait(5)
+                raise error_type("optional write unavailable")
+            finally:
+                finished.set()
+
+        method = "publish_ray_dashboard_" + ("metric_samples" if kind == "metric_samples" else kind)
+        monkeypatch.setattr(sdk_client.TaskInstanceOperations, method, blocked_write)
+
+        def subprocess_main():
+            decoder = CommsDecoder()
+            decoder._get_response()
+            task_runner.SUPERVISOR_COMMS = decoder
+            publish = getattr(ray_dashboard, "publish_" + kind)
+            kwargs = (
+                {"section": "jobs"}
+                if kind == "snapshot"
+                else {"samples": []}
+                if kind == "metric_samples"
+                else {}
+            )
+            assert publish(**kwargs).ok
+            assert decoder.send(GetVariable(key="business")).value == "continues"
+
+        proc = ActivitySubprocess.start(
+            dag_rel_path=os.devnull,
+            bundle_info=FAKE_BUNDLE,
+            what=TaskInstance(
+                id=TI_ID,
+                task_id="business",
+                dag_id="dashboard",
+                run_id="run",
+                try_number=1,
+                dag_version_id=uuid7(),
+            ),
+            client=client,
+            target=subprocess_main,
+        )
+        try:
+            # The telemetry server remains blocked throughout both the business
+            # call and task shutdown. Neither is allowed to wait for its response.
+            assert proc.wait() == 0
+            assert business.is_set()
+            assert not release.is_set()
+            assert proc._dashboard_request is None
+            assert not proc._dashboard_queue
+        finally:
+            release.set()
+            assert finished.wait(2)
+            client.close()
 
     def test_no_heartbeat_in_overtime(self, spy_agency: kgb.SpyAgency, monkeypatch, mocker, make_ti_context):
         """Test that we don't try and send heartbeats for task that are in "overtime"."""
@@ -2626,11 +2775,14 @@ class TestHandleRequest:
             id=TI_ID,
             pid=12345,
             stdin=write_end,
-            client=mocker.Mock(),
+            client=mocker.MagicMock(spec=sdk_client.Client),
             process=mocker.Mock(),
         )
 
-        return subprocess, read_end
+        subprocess.client.for_background_requests.return_value.__enter__.return_value = subprocess.client
+        yield subprocess, read_end
+        read_end.close()
+        write_end.close()
 
     @patch("airflow.sdk.execution_time.supervisor.mask_secret")
     @pytest.mark.parametrize("test_case", REQUEST_TEST_CASES, ids=lambda tc: tc.test_id)
@@ -2675,6 +2827,10 @@ class TestHandleRequest:
         req_frame = _RequestFrame(id=randint(1, 2**32 - 1), body=message.model_dump())
         generator.send(req_frame)
 
+        if isinstance(message, (RayDashboardMetadata, RayDashboardSnapshot, RayDashboardMetricSamples)):
+            watched_subprocess._dashboard_request[1].result(timeout=2)
+            watched_subprocess._drain_dashboard_response()
+
         if mask_secret_args is not None:
             mock_mask_secret.assert_called_with(*mask_secret_args)
 
@@ -2702,6 +2858,151 @@ class TestHandleRequest:
         if frame.body is not None and client_mock:
             decoder = CommsDecoder(socket=None).body_decoder  # type: ignore[var-annotated, arg-type]
             assert decoder.validate_python(frame.body) == client_mock.response
+
+    @pytest.mark.parametrize(
+        "error_type", [httpx.ReadTimeout, httpx.ConnectError, httpx.PoolTimeout, httpx.RemoteProtocolError]
+    )
+    @pytest.mark.parametrize("background", [False, True])
+    def test_network_errors_are_returned_to_task(self, watched_subprocess, error_type, background):
+        proc, reader = watched_subprocess
+        error = error_type("network unavailable")
+        if background:
+            msg = RayDashboardMetricSamples(samples=[])
+            method = proc.client.task_instances.publish_ray_dashboard_metric_samples
+        else:
+            msg = GetVariable(key="key")
+            method = proc.client.variables.get
+        method.side_effect = error
+        generator = proc.handle_requests(log=structlog.get_logger())
+        next(generator)
+        generator.send(_RequestFrame(id=42, body=msg.model_dump()))
+        if background:
+            with pytest.raises(error_type):
+                proc._dashboard_request[1].result(timeout=2)
+            proc._drain_dashboard_response()
+        reader.settimeout(1)
+        size = int.from_bytes(reader.recv(4), "big")
+        frame = msgspec.msgpack.decode(reader.recv(size), type=_ResponseFrame)
+        assert frame.id == 42
+        assert frame.error["detail"]["error_type"] == error_type.__name__
+        with pytest.raises(AirflowRuntimeError, match="network unavailable"):
+            CommsDecoder(socket=None)._from_frame(frame)
+        # A failed request must not poison the generator or the task's next call.
+        proc.client.variables.get.side_effect = None
+        proc.client.variables.get.return_value = VariableResult(key="key", value="recovered")
+        generator.send(_RequestFrame(id=43, body=GetVariable(key="key").model_dump()))
+        size = int.from_bytes(reader.recv(4), "big")
+        assert msgspec.msgpack.decode(reader.recv(size), type=_ResponseFrame).body["value"] == "recovered"
+
+    def test_metric_queue_is_bounded_and_late_response_is_discarded(self, watched_subprocess, mocker):
+        proc, _ = watched_subprocess
+        pending = mocker.Mock(spec=threading.Thread)
+        mocker.patch("airflow.sdk.execution_time.supervisor.threading.Thread", return_value=pending)
+        send = mocker.patch.object(ActivitySubprocess, "send_msg", autospec=True)
+        proc._submit_dashboard_request(RayDashboardMetricSamples(samples=[]), 1)
+        future = proc._dashboard_request[1]
+        for request_id in range(2, 9):
+            proc._submit_dashboard_request(RayDashboardMetricSamples(samples=[]), request_id)
+        proc._submit_dashboard_request(RayDashboardMetricSamples(samples=[]), 9)
+        assert send.call_args.kwargs["error"].detail["status_code"] == 429
+        assert send.call_args.kwargs["request_id"] == 9
+        pending.start.assert_called_once()
+        send.reset_mock()
+        proc._exit_code = 0
+        future.set_result(OKResponse(ok=True))
+        proc._drain_dashboard_response()
+        send.assert_not_called()
+        assert proc._dashboard_request is None
+
+    @pytest.mark.parametrize("background", [False, True])
+    def test_non_json_http_error_is_returned_to_task(self, watched_subprocess, background):
+        proc, reader = watched_subprocess
+        error = httpx.HTTPStatusError(
+            "proxy unavailable",
+            request=httpx.Request("POST", "http://api/"),
+            response=httpx.Response(503, text="upstream unavailable"),
+        )
+        if background:
+            msg = RayDashboardMetricSamples(samples=[])
+            proc.client.task_instances.publish_ray_dashboard_metric_samples.side_effect = error
+        else:
+            msg = GetVariable(key="key")
+            proc.client.variables.get.side_effect = error
+        generator = proc.handle_requests(log=structlog.get_logger())
+        next(generator)
+        generator.send(_RequestFrame(id=42, body=msg.model_dump()))
+        if background:
+            with pytest.raises(httpx.HTTPStatusError):
+                proc._dashboard_request[1].result(timeout=2)
+            proc._drain_dashboard_response()
+        reader.settimeout(1)
+        size = int.from_bytes(reader.recv(4), "big")
+        frame = msgspec.msgpack.decode(reader.recv(size), type=_ResponseFrame)
+        assert frame.error["detail"]["status_code"] == 503
+        assert frame.error["detail"]["detail"] == "upstream unavailable"
+
+    @pytest.mark.parametrize("error_type", [httpx.ReadTimeout, ValueError, RuntimeError])
+    @pytest.mark.parametrize(
+        ("message", "method"),
+        [
+            (RayDashboardMetadata(wait_for_delivery=False), "publish_ray_dashboard_metadata"),
+            (RayDashboardSnapshot(section="jobs", wait_for_delivery=False), "publish_ray_dashboard_snapshot"),
+            (
+                RayDashboardMetricSamples(samples=[], wait_for_delivery=False),
+                "publish_ray_dashboard_metric_samples",
+            ),
+        ],
+    )
+    def test_best_effort_failure_does_not_send_unsolicited_error(
+        self, watched_subprocess, message, method, error_type, mocker
+    ):
+        proc, reader = watched_subprocess
+        getattr(proc.client.task_instances, method).side_effect = error_type("optional write failed")
+        generator = proc.handle_requests(log=structlog.get_logger())
+        next(generator)
+        generator.send(_RequestFrame(id=1, body=message.model_dump()))
+        with pytest.raises(error_type):
+            proc._dashboard_request[1].result(timeout=2)
+        reader.settimeout(1)
+        size = int.from_bytes(reader.recv(4), "big")
+        accepted = msgspec.msgpack.decode(reader.recv(size), type=_ResponseFrame)
+        assert accepted.id == 1
+        assert accepted.body == {"ok": True, "type": "OKResponse"}
+        proc._drain_dashboard_response()
+        # If a late error frame leaked into the SDK channel, this business call
+        # would receive request 1's error instead of its own response.
+        proc.client.variables.get.return_value = VariableResult(key="business", value="continues")
+        generator.send(_RequestFrame(id=2, body=GetVariable(key="business").model_dump()))
+        size = int.from_bytes(reader.recv(4), "big")
+        result = msgspec.msgpack.decode(reader.recv(size), type=_ResponseFrame)
+        assert result.id == 2
+        assert result.body["value"] == "continues"
+        proc.client.for_background_requests.assert_called_once_with(retry_requests=False)
+
+    @pytest.mark.parametrize("start_error", [False, True])
+    def test_best_effort_queue_and_thread_failure_do_not_fail_task(
+        self, watched_subprocess, mocker, start_error
+    ):
+        proc, _ = watched_subprocess
+        thread = mocker.Mock(spec=threading.Thread)
+        if start_error:
+            thread.start.side_effect = RuntimeError("no threads available")
+        mocker.patch("airflow.sdk.execution_time.supervisor.threading.Thread", return_value=thread)
+        send = mocker.patch.object(ActivitySubprocess, "send_msg", autospec=True)
+        message = RayDashboardMetadata(wait_for_delivery=False)
+        proc._submit_dashboard_request(message, 1)
+        if start_error:
+            proc._drain_dashboard_response()
+            assert proc._dashboard_request is None
+        else:
+            for request_id in range(2, 10):
+                proc._submit_dashboard_request(message, request_id)
+            assert len(proc._dashboard_queue) == 7
+            assert send.call_args.args[1] == OKResponse(ok=False)
+            proc._exit_code = 0
+            proc._drain_dashboard_response()
+            assert not proc._dashboard_queue
+        assert all(call.args[1] is not None for call in send.call_args_list)
 
     def test_all_to_supervisor_messages_are_covered(self):
         """Ensure all ToSupervisor message types have test coverage."""
@@ -2825,6 +3126,26 @@ class TestSetSupervisorComms:
 
 
 class TestInProcessTestSupervisor:
+    @pytest.mark.parametrize("wait_for_delivery", [False, True])
+    def test_dashboard_returns_an_in_process_response_without_background_work(
+        self, mocker, wait_for_delivery
+    ):
+        client = mocker.MagicMock(spec=sdk_client.Client)
+        client.task_instances.publish_ray_dashboard_metadata.return_value = OKResponse(ok=True)
+        supervisor = InProcessTestSupervisor(
+            id=TI_ID,
+            pid=123,
+            process=mocker.Mock(spec=psutil.Process),
+            process_log=mocker.Mock(),
+            client=client,
+        )
+        comms = InProcessSupervisorComms(supervisor=supervisor)
+        supervisor.comms = comms
+        response = comms.send(RayDashboardMetadata(wait_for_delivery=wait_for_delivery))
+        assert response == OKResponse(ok=wait_for_delivery)
+        assert client.task_instances.publish_ray_dashboard_metadata.call_count == int(wait_for_delivery)
+        client.for_background_requests.assert_not_called()
+
     def test_inprocess_supervisor_comms_roundtrip(self):
         """
         Test that InProcessSupervisorComms correctly sends a message to the supervisor,

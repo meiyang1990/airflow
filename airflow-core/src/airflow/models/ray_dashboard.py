@@ -17,11 +17,12 @@
 # under the License.
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
-from uuid import UUID
+from uuid import UUID, uuid5
 
 import uuid6
 from sqlalchemy import (
@@ -35,16 +36,20 @@ from sqlalchemy import (
     Uuid,
     select,
 )
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from airflow._shared.timezones import timezone
 from airflow.models.base import Base, StringID
 from airflow.utils.session import NEW_SESSION, provide_session
-from airflow.utils.sqlalchemy import ExtendedJSON, UtcDateTime
+from airflow.utils.sqlalchemy import ExtendedJSON, UtcDateTime, get_dialect_name
 
 if TYPE_CHECKING:
     from sqlalchemy.orm.session import Session
+    from sqlalchemy.sql import Executable
 
 
 RAY_DASHBOARD_MAX_SECTION_PAYLOAD_BYTES = 1024 * 1024
@@ -139,7 +144,7 @@ class RayDashboardTaskInstance(Base):
         "RayDashboardSnapshot",
         back_populates="dashboard",
         cascade="all, delete-orphan",
-        lazy="selectin",
+        lazy="raise",
     )
     metric_samples = relationship(
         "RayDashboardMetricSample",
@@ -436,10 +441,11 @@ def add_ray_dashboard_metric_samples(
     samples: Sequence[dict[str, Any]],
     session: Session = NEW_SESSION,
 ) -> list[RayDashboardMetricSample]:
-    """Add directly sampled Ray metric values for a task attempt."""
+    """Persist samples once, including concurrent retries after a response timeout."""
+    session.flush()
     metric_samples = [
         RayDashboardMetricSample(
-            dashboard=dashboard,
+            dashboard_id=dashboard.id,
             metric_name=sample["metric_name"],
             metric_unit=sample.get("metric_unit"),
             pod_name=sample.get("pod_name")
@@ -465,9 +471,49 @@ def add_ray_dashboard_metric_samples(
         )
         for sample in samples
     ]
-    session.add_all(metric_samples)
+    rows = {}
+    for sample in metric_samples:
+        values = {
+            column.name: getattr(sample, column.name)
+            for column in RayDashboardMetricSample.__table__.columns
+            if column.name not in {"id", "dashboard_id", "created_at"}
+        }
+        values["value"] = float(values["value"])
+        identity = {**values, "sampled_at": timezone.convert_to_utc(sample.sampled_at).isoformat()}
+        sample.id = uuid5(dashboard.id, json.dumps(identity, sort_keys=True, separators=(",", ":")))
+        rows[sample.id] = {"id": sample.id, "dashboard_id": dashboard.id, **values}
+
+    if not rows:
+        return []
+
+    dialect = get_dialect_name(session)
+    stmt: Executable
+    if dialect == "postgresql":
+        stmt = (
+            postgres_insert(RayDashboardMetricSample)
+            .values(list(rows.values()))
+            .on_conflict_do_nothing(index_elements=["id"])
+        )
+    elif dialect == "sqlite":
+        stmt = (
+            sqlite_insert(RayDashboardMetricSample)
+            .values(list(rows.values()))
+            .on_conflict_do_nothing(index_elements=["id"])
+        )
+    elif dialect == "mysql":
+        mysql_stmt = mysql_insert(RayDashboardMetricSample).values(list(rows.values()))
+        stmt = mysql_stmt.on_duplicate_key_update(id=mysql_stmt.inserted.id)
+    else:
+        raise ValueError(f"Unsupported Ray metric storage dialect: {dialect}")
+    session.execute(stmt)
     dashboard.updated_at = timezone.utcnow()
-    return metric_samples
+    persisted = {
+        sample.id: sample
+        for sample in session.scalars(
+            select(RayDashboardMetricSample).where(RayDashboardMetricSample.id.in_(rows))
+        )
+    }
+    return [persisted[sample_id] for sample_id in rows]
 
 
 @provide_session
@@ -506,5 +552,13 @@ def list_ray_dashboard_metric_samples(
         stmt = stmt.where(RayDashboardMetricSample.sampled_at >= start_date)
     if end_date is not None:
         stmt = stmt.where(RayDashboardMetricSample.sampled_at <= end_date)
-    stmt = stmt.order_by(RayDashboardMetricSample.sampled_at.asc()).limit(limit).offset(offset)
+    stmt = (
+        stmt.order_by(
+            RayDashboardMetricSample.sampled_at.asc(),
+            RayDashboardMetricSample.created_at.asc(),
+            RayDashboardMetricSample.id.asc(),
+        )
+        .limit(limit)
+        .offset(offset)
+    )
     return session.scalars(stmt).all()
