@@ -2287,7 +2287,7 @@ apiServer:
 
   # Number of Airflow API servers in the Deployment.
   # Omitted from the Deployment, when HPA is enabled.
-  replicas: 1
+  replicas: 2
 
   # Max number of old ReplicaSets to retain
   revisionHistoryLimit: ~

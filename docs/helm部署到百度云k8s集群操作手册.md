@@ -35,6 +35,7 @@
 | PostgreSQL | 使用外部数据库，Chart 内置 PostgreSQL 关闭 |
 | 数据库地址 | `192.168.48.2:5432/airflow_meta` |
 | API Server Service | `LoadBalancer` |
+| API Server 副本数 | `2`（固定双副本，HPA 关闭） |
 | 公网 EIP | `120.48.176.248` |
 | DAG 存储 | CFS PVC，`storageClassName: cfs-shared-sc`，`ReadWriteMany`，`1Gi` |
 | 日志存储 | CFS PVC，`storageClassName: cfs-shared-sc`，`100Gi` |
