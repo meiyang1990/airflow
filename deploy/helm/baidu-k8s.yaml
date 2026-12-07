@@ -2457,11 +2457,11 @@ apiServer:
 
   resources:
     limits:
-      cpu: "1"
-      memory: 4Gi
+      cpu: "4"
+      memory: 8Gi
     requests:
-      cpu: 200m
-      memory: 512Mi
+      cpu: 2000m
+      memory: 4192Mi
 
   # Add custom annotations to the `apiServer` ConfigMap
   configMapAnnotations: {}
