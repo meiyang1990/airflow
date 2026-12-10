@@ -472,6 +472,16 @@ export const UseTaskInstanceServiceGetMappedTaskInstanceTriesKeyFn = ({ dagId, d
   mapIndex: number;
   taskId: string;
 }, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetMappedTaskInstanceTriesKey, ...(queryKey ?? [{ dagId, dagRunId, mapIndex, taskId }])];
+export type TaskInstanceServiceGetTaskParametersDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getTaskParameters>>;
+export type TaskInstanceServiceGetTaskParametersQueryResult<TData = TaskInstanceServiceGetTaskParametersDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
+export const useTaskInstanceServiceGetTaskParametersKey = "TaskInstanceServiceGetTaskParameters";
+export const UseTaskInstanceServiceGetTaskParametersKeyFn = ({ dagId, dagRunId, mapIndex, taskId, tryNumber }: {
+  dagId: string;
+  dagRunId: string;
+  mapIndex: number;
+  taskId: string;
+  tryNumber: number;
+}, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetTaskParametersKey, ...(queryKey ?? [{ dagId, dagRunId, mapIndex, taskId, tryNumber }])];
 export type TaskInstanceServiceGetRayDashboardAvailabilityDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getRayDashboardAvailability>>;
 export type TaskInstanceServiceGetRayDashboardAvailabilityQueryResult<TData = TaskInstanceServiceGetRayDashboardAvailabilityDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
 export const useTaskInstanceServiceGetRayDashboardAvailabilityKey = "TaskInstanceServiceGetRayDashboardAvailability";
@@ -551,13 +561,14 @@ export const UseTaskInstanceServiceGetTaskInstanceAiResourceAnalysisKeyFn = ({ d
 export type TaskInstanceServiceGetTaskInstanceAiDiagnosisDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getTaskInstanceAiDiagnosis>>;
 export type TaskInstanceServiceGetTaskInstanceAiDiagnosisQueryResult<TData = TaskInstanceServiceGetTaskInstanceAiDiagnosisDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
 export const useTaskInstanceServiceGetTaskInstanceAiDiagnosisKey = "TaskInstanceServiceGetTaskInstanceAiDiagnosis";
-export const UseTaskInstanceServiceGetTaskInstanceAiDiagnosisKeyFn = ({ dagId, dagRunId, mapIndex, taskId, tryNumber }: {
+export const UseTaskInstanceServiceGetTaskInstanceAiDiagnosisKeyFn = ({ dagId, dagRunId, forceRefresh, mapIndex, taskId, tryNumber }: {
   dagId: string;
   dagRunId: string;
+  forceRefresh?: boolean;
   mapIndex: number;
   taskId: string;
   tryNumber: number;
-}, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetTaskInstanceAiDiagnosisKey, ...(queryKey ?? [{ dagId, dagRunId, mapIndex, taskId, tryNumber }])];
+}, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetTaskInstanceAiDiagnosisKey, ...(queryKey ?? [{ dagId, dagRunId, forceRefresh, mapIndex, taskId, tryNumber }])];
 export type TaskInstanceServiceGetLatestTaskInstanceAiDiagnosisHistoryDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getLatestTaskInstanceAiDiagnosisHistory>>;
 export type TaskInstanceServiceGetLatestTaskInstanceAiDiagnosisHistoryQueryResult<TData = TaskInstanceServiceGetLatestTaskInstanceAiDiagnosisHistoryDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
 export const useTaskInstanceServiceGetLatestTaskInstanceAiDiagnosisHistoryKey = "TaskInstanceServiceGetLatestTaskInstanceAiDiagnosisHistory";

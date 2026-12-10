@@ -53,6 +53,7 @@ from airflow.models.ray_dashboard import (
     RayDashboardSnapshot,
     get_ray_dashboard_task_instance,
 )
+from airflow.models.task_parameters import TaskParameterSnapshot
 from airflow.models.taskinstance import TaskInstance
 from airflow.models.taskinstancehistory import TaskInstanceHistory
 from airflow.providers.standard.operators.empty import EmptyOperator
@@ -181,6 +182,127 @@ def _set_ray_dashboard_ingestion_token(exec_app, ti, **claim_overrides):
 class TestRayDashboardIngestion:
     def teardown_method(self):
         clear_db_runs()
+
+    def test_parameter_snapshot_is_immutable_and_does_not_create_dashboard(
+        self, client, exec_app, session, create_task_instance
+    ):
+        ti = create_task_instance(task_id="parameter_snapshot", state=State.RUNNING)
+        session.commit()
+        _set_ray_dashboard_ingestion_token(exec_app, ti)
+        identity = {
+            "dag_id": ti.dag_id,
+            "run_id": ti.run_id,
+            "task_id": ti.task_id,
+            "map_index": ti.map_index,
+        }
+        component = {
+            "status": "captured",
+            "collected_at": "2026-12-10T00:00:00Z",
+            "source": "submission",
+            "submitted_present": True,
+            "submitted": {"password": "hidden-secret", "count": 2},
+            "effective": {"count": 2},
+        }
+        body = {"try_number": ti.try_number, "parameter_snapshot": {**identity, "dag_json": component}}
+        url = f"/execution/task-instances/{ti.id}/ray-dashboard/ingest"
+        for _ in range(2):
+            response = client.post(url, json=body)
+            assert response.status_code == 201, response.json()
+        snapshot = session.scalar(
+            select(TaskParameterSnapshot).filter_by(**identity, try_number=ti.try_number)
+        )
+        assert snapshot.dag_json["submitted"]["password"] == "***"
+        assert snapshot.dag_json["effective"] == {"count": 2}
+        assert get_ray_dashboard_task_instance(**identity, try_number=ti.try_number, session=session) is None
+        component["collected_at"] = "2026-12-10T01:00:00Z"
+        assert client.post(url, json=body).status_code == 201
+        component["effective"]["count"] = 3
+        assert client.post(url, json=body).status_code == 409
+        session.expire_all()
+        assert session.scalar(select(TaskParameterSnapshot).filter_by(**identity)).dag_json["effective"] == {
+            "count": 2
+        }
+
+    @pytest.mark.parametrize("invalid", ["identity", "attempt", "size"])
+    def test_parameter_snapshot_rejects_invalid_input(
+        self, client, exec_app, session, create_task_instance, invalid
+    ):
+        ti = create_task_instance(task_id="invalid_parameters", state=State.RUNNING)
+        session.commit()
+        _set_ray_dashboard_ingestion_token(exec_app, ti)
+        identity = {
+            "dag_id": ti.dag_id,
+            "run_id": ti.run_id,
+            "task_id": ti.task_id,
+            "map_index": ti.map_index,
+        }
+        component = {
+            "status": "captured",
+            "collected_at": "2026-12-10T00:00:00Z",
+            "source": "submission",
+            "effective": {},
+        }
+        body = {"try_number": ti.try_number, "parameter_snapshot": {**identity, "dag_json": component}}
+        if invalid == "identity":
+            body["parameter_snapshot"]["task_id"] = "another_task"
+        elif invalid == "attempt":
+            body["try_number"] += 1
+        else:
+            component["effective"] = {"oversized": "x" * (1024 * 1024)}
+        response = client.post(f"/execution/task-instances/{ti.id}/ray-dashboard/ingest", json=body)
+        assert response.status_code == (422 if invalid == "size" else 403), response.json()
+
+    @pytest.mark.usefixtures("_use_real_jwt_bearer")
+    def test_fixed_token_ingests_parameters_without_jwt_secret(self, client, session, create_task_instance):
+        ti = create_task_instance(task_id="fixed_token_parameters", state=State.RUNNING)
+        session.commit()
+        identity = {
+            "dag_id": ti.dag_id,
+            "run_id": ti.run_id,
+            "task_id": ti.task_id,
+            "map_index": ti.map_index,
+        }
+        with conf_vars(
+            {
+                ("api_auth", "ray_dashboard_ingestion_token"): "fixed-test-token",
+                ("api_auth", "jwt_secret"): "",
+                ("api_auth", "jwt_private_key_path"): "",
+            }
+        ):
+            response = client.post(
+                f"/execution/task-instances/{ti.id}/ray-dashboard/ingest",
+                headers={"Authorization": "Bearer fixed-test-token"},
+                json={
+                    "try_number": ti.try_number,
+                    "parameter_snapshot": {
+                        **identity,
+                        "dag_json": {
+                            "status": "captured",
+                            "collected_at": "2026-12-10T00:00:00Z",
+                            "source": "submission",
+                            "effective": {"count": 2},
+                        },
+                    },
+                },
+            )
+        assert response.status_code == 201, response.json()
+        assert session.scalar(select(TaskParameterSnapshot).filter_by(**identity)).dag_json["effective"] == {
+            "count": 2
+        }
+
+    def test_previous_ingestion_version_accepts_legacy_payload(
+        self, client, exec_app, session, create_task_instance
+    ):
+        ti = create_task_instance(task_id="legacy_parameter_ingestion", state=State.RUNNING)
+        session.commit()
+        _set_ray_dashboard_ingestion_token(exec_app, ti)
+        with conf_vars({("api_auth", "ray_dashboard_ingestion_token"): "fixed-test-token"}):
+            response = client.post(
+                f"/execution/task-instances/{ti.id}/ray-dashboard/ingest",
+                headers={"Airflow-API-Version": "2026-12-08", "Authorization": "Bearer fixed-test-token"},
+                json={"try_number": ti.try_number, "sections": []},
+            )
+        assert response.status_code == 201, response.json()
 
     def test_metric_post_retries_do_not_duplicate_samples(self, client, session, create_task_instance):
         ti = create_task_instance(task_id="retry_ray_metrics", state=State.RUNNING)

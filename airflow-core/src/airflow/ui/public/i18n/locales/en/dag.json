@@ -279,10 +279,29 @@
     "runs": "Runs",
     "taskInstances": "Task Instances",
     "tasks": "Tasks",
-    "xcom": "XCom"
+    "xcom": "XCom",
+    "taskParameters": "Task Parameters"
   },
   "taskGroups": {
     "collapseAll": "Collapse all task groups",
     "expandAll": "Expand all task groups"
+  },
+  "taskParameters": {
+    "title": "Task Parameters",
+    "dag_json": "DAG JSON parameters",
+    "operator_yaml": "Operator YAML parameters",
+    "sanitized": "Read-only runtime snapshot. Sensitive values are masked. Parameters expanded for individual inputs are not included.",
+    "missing": "No snapshot captured for this attempt.",
+    "loadError": "Unable to load parameters. Check your access and the selected attempt.",
+    "submitted": "Submitted json_conf",
+    "effective": "Effective runtime configuration",
+    "sourceYaml": "Source YAML (sanitized)",
+    "notProvided": "Not provided",
+    "states": {
+      "pending": "Capture in progress (incomplete)",
+      "captured": "Captured",
+      "failed": "Capture incomplete or failed",
+      "not_applicable": "Not applicable"
+    }
   }
 }

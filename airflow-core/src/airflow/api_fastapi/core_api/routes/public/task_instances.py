@@ -95,6 +95,7 @@ from airflow.api_fastapi.core_api.datamodels.task_instances import (
     TaskInstanceResponse,
     TaskInstancesBatchBody,
 )
+from airflow.api_fastapi.core_api.datamodels.task_parameters import TaskParametersResponse
 from airflow.api_fastapi.core_api.openapi.exceptions import create_openapi_http_exception_doc
 from airflow.api_fastapi.core_api.security import GetUserDep, ReadableTIFilterDep, requires_access_dag
 from airflow.api_fastapi.core_api.services.public.task_instance_ai_diagnosis import (
@@ -131,6 +132,7 @@ from airflow.models.task_instance_ai_diagnosis import (
     get_latest_task_instance_ai_diagnosis,
 )
 from airflow.models.task_instance_ai_resource_analysis import TaskInstanceAIResourceAnalysis
+from airflow.models.task_parameters import TaskParameterSnapshot, sanitize_parameters
 from airflow.models.taskinstance import TaskInstance as TI, clear_task_instances
 from airflow.models.taskinstancehistory import TaskInstanceHistory as TIH
 from airflow.ti_deps.dep_context import DepContext
@@ -569,6 +571,34 @@ def get_mapped_task_instance_tries(
         task_id=task_id,
         map_index=map_index,
         session=session,
+    )
+
+
+@task_instances_router.get(
+    task_instances_prefix + "/{task_id}/{map_index}/parameters",
+    responses=create_openapi_http_exception_doc([status.HTTP_404_NOT_FOUND]),
+    dependencies=[Depends(requires_access_dag(method="GET", access_entity=DagAccessEntity.TASK_INSTANCE))],
+)
+def get_task_parameters(
+    dag_id: str,
+    dag_run_id: str,
+    task_id: str,
+    map_index: int,
+    try_number: Annotated[int, Query(ge=1)],
+    session: SessionDep,
+) -> TaskParametersResponse:
+    """Read the selected attempt's stored parameters without consulting live configuration."""
+    identity = dict(dag_id=dag_id, run_id=dag_run_id, task_id=task_id, map_index=map_index)
+    current = session.scalar(select(TI).filter_by(**identity))
+    historical = session.scalar(select(TIH.try_number).filter_by(**identity, try_number=try_number))
+    if current is None or (current.try_number != try_number and historical is None):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Task Instance attempt not found")
+    snapshot = session.scalar(select(TaskParameterSnapshot).filter_by(**identity, try_number=try_number))
+    return TaskParametersResponse(
+        **identity,
+        try_number=try_number,
+        dag_json=sanitize_parameters(snapshot.dag_json) if snapshot else None,
+        operator_yaml=sanitize_parameters(snapshot.operator_yaml) if snapshot else None,
     )
 
 

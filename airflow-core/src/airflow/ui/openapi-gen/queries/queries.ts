@@ -893,6 +893,25 @@ export const useTaskInstanceServiceGetMappedTaskInstanceTries = <TData = Common.
   taskId: string;
 }, queryKey?: TQueryKey, options?: Omit<UseQueryOptions<TData, TError>, "queryKey" | "queryFn">) => useQuery<TData, TError>({ queryKey: Common.UseTaskInstanceServiceGetMappedTaskInstanceTriesKeyFn({ dagId, dagRunId, mapIndex, taskId }, queryKey), queryFn: () => TaskInstanceService.getMappedTaskInstanceTries({ dagId, dagRunId, mapIndex, taskId }) as TData, ...options });
 /**
+* Get Task Parameters
+* Read the selected attempt's stored parameters without consulting live configuration.
+* @param data The data for the request.
+* @param data.dagId
+* @param data.dagRunId
+* @param data.taskId
+* @param data.mapIndex
+* @param data.tryNumber
+* @returns TaskParametersResponse Successful Response
+* @throws ApiError
+*/
+export const useTaskInstanceServiceGetTaskParameters = <TData = Common.TaskInstanceServiceGetTaskParametersDefaultResponse, TError = unknown, TQueryKey extends Array<unknown> = unknown[]>({ dagId, dagRunId, mapIndex, taskId, tryNumber }: {
+  dagId: string;
+  dagRunId: string;
+  mapIndex: number;
+  taskId: string;
+  tryNumber: number;
+}, queryKey?: TQueryKey, options?: Omit<UseQueryOptions<TData, TError>, "queryKey" | "queryFn">) => useQuery<TData, TError>({ queryKey: Common.UseTaskInstanceServiceGetTaskParametersKeyFn({ dagId, dagRunId, mapIndex, taskId, tryNumber }, queryKey), queryFn: () => TaskInstanceService.getTaskParameters({ dagId, dagRunId, mapIndex, taskId, tryNumber }) as TData, ...options });
+/**
 * Get Ray Dashboard Availability
 * Get Ray Dashboard availability for a task instance attempt.
 * @param data The data for the request.
@@ -1047,16 +1066,18 @@ export const useTaskInstanceServiceGetTaskInstanceAiResourceAnalysis = <TData = 
 * @param data.taskId
 * @param data.mapIndex
 * @param data.tryNumber
+* @param data.forceRefresh
 * @returns TaskInstanceAIDiagnosisResponse Successful Response
 * @throws ApiError
 */
-export const useTaskInstanceServiceGetTaskInstanceAiDiagnosis = <TData = Common.TaskInstanceServiceGetTaskInstanceAiDiagnosisDefaultResponse, TError = unknown, TQueryKey extends Array<unknown> = unknown[]>({ dagId, dagRunId, mapIndex, taskId, tryNumber }: {
+export const useTaskInstanceServiceGetTaskInstanceAiDiagnosis = <TData = Common.TaskInstanceServiceGetTaskInstanceAiDiagnosisDefaultResponse, TError = unknown, TQueryKey extends Array<unknown> = unknown[]>({ dagId, dagRunId, forceRefresh, mapIndex, taskId, tryNumber }: {
   dagId: string;
   dagRunId: string;
+  forceRefresh?: boolean;
   mapIndex: number;
   taskId: string;
   tryNumber: number;
-}, queryKey?: TQueryKey, options?: Omit<UseQueryOptions<TData, TError>, "queryKey" | "queryFn">) => useQuery<TData, TError>({ queryKey: Common.UseTaskInstanceServiceGetTaskInstanceAiDiagnosisKeyFn({ dagId, dagRunId, mapIndex, taskId, tryNumber }, queryKey), queryFn: () => TaskInstanceService.getTaskInstanceAiDiagnosis({ dagId, dagRunId, mapIndex, taskId, tryNumber }) as TData, ...options });
+}, queryKey?: TQueryKey, options?: Omit<UseQueryOptions<TData, TError>, "queryKey" | "queryFn">) => useQuery<TData, TError>({ queryKey: Common.UseTaskInstanceServiceGetTaskInstanceAiDiagnosisKeyFn({ dagId, dagRunId, forceRefresh, mapIndex, taskId, tryNumber }, queryKey), queryFn: () => TaskInstanceService.getTaskInstanceAiDiagnosis({ dagId, dagRunId, forceRefresh, mapIndex, taskId, tryNumber }) as TData, ...options });
 /**
 * Get Latest Task Instance Ai Diagnosis History
 * Get the latest stored AI diagnosis for a task instance without generating a new one.

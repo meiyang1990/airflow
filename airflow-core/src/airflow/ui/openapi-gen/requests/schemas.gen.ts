@@ -4602,6 +4602,49 @@ export const $MaterializeAssetBody = {
     description: 'Materialize asset request.'
 } as const;
 
+export const $ParameterFile = {
+    properties: {
+        path: {
+            type: 'string',
+            maxLength: 4096,
+            title: 'Path'
+        },
+        source: {
+            type: 'string',
+            maxLength: 4096,
+            title: 'Source'
+        },
+        scope: {
+            type: 'string',
+            maxLength: 255,
+            title: 'Scope',
+            default: ''
+        },
+        fingerprint: {
+            type: 'string',
+            maxLength: 64,
+            title: 'Fingerprint',
+            default: ''
+        },
+        source_yaml: {
+            type: 'string',
+            title: 'Source Yaml'
+        },
+        effective: {
+            additionalProperties: {
+                '$ref': '#/components/schemas/JsonValue'
+            },
+            type: 'object',
+            title: 'Effective'
+        }
+    },
+    additionalProperties: false,
+    type: 'object',
+    required: ['path', 'source', 'source_yaml', 'effective'],
+    title: 'ParameterFile',
+    description: 'One configuration as loaded by the runtime, before and after overrides.'
+} as const;
+
 export const $PatchTaskInstanceBody = {
     properties: {
         new_state: {
@@ -5809,6 +5852,83 @@ export const $SchedulerInfoResponse = {
     required: ['status', 'latest_scheduler_heartbeat'],
     title: 'SchedulerInfoResponse',
     description: 'Scheduler info serializer for responses.'
+} as const;
+
+export const $StoredParameterComponent = {
+    properties: {
+        status: {
+            type: 'string',
+            enum: ['pending', 'captured', 'failed', 'not_applicable'],
+            title: 'Status'
+        },
+        collected_at: {
+            type: 'string',
+            format: 'date-time',
+            title: 'Collected At'
+        },
+        source: {
+            type: 'string',
+            maxLength: 4096,
+            title: 'Source'
+        },
+        submitted_present: {
+            anyOf: [
+                {
+                    type: 'boolean'
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Submitted Present'
+        },
+        submitted: {
+            '$ref': '#/components/schemas/JsonValue'
+        },
+        effective: {
+            anyOf: [
+                {
+                    additionalProperties: {
+                        '$ref': '#/components/schemas/JsonValue'
+                    },
+                    type: 'object'
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Effective'
+        },
+        files: {
+            items: {
+                '$ref': '#/components/schemas/ParameterFile'
+            },
+            type: 'array',
+            maxItems: 20,
+            title: 'Files'
+        },
+        error: {
+            anyOf: [
+                {
+                    type: 'string',
+                    maxLength: 1000
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Error'
+        },
+        fingerprint: {
+            type: 'string',
+            title: 'Fingerprint'
+        }
+    },
+    additionalProperties: false,
+    type: 'object',
+    required: ['status', 'collected_at', 'source', 'fingerprint'],
+    title: 'StoredParameterComponent',
+    description: 'A stored component with a server-computed fingerprint.'
 } as const;
 
 export const $StructuredLogMessage = {
@@ -7226,6 +7346,67 @@ export const $TaskOutletAssetReference = {
     required: ['dag_id', 'task_id', 'created_at', 'updated_at'],
     title: 'TaskOutletAssetReference',
     description: 'Task outlet reference serializer for assets.'
+} as const;
+
+export const $TaskParametersResponse = {
+    properties: {
+        schema_version: {
+            type: 'integer',
+            const: 1,
+            title: 'Schema Version',
+            default: 1
+        },
+        dag_id: {
+            type: 'string',
+            title: 'Dag Id'
+        },
+        run_id: {
+            type: 'string',
+            title: 'Run Id'
+        },
+        task_id: {
+            type: 'string',
+            title: 'Task Id'
+        },
+        map_index: {
+            type: 'integer',
+            title: 'Map Index'
+        },
+        try_number: {
+            type: 'integer',
+            title: 'Try Number'
+        },
+        sanitized: {
+            type: 'boolean',
+            title: 'Sanitized',
+            default: true
+        },
+        dag_json: {
+            anyOf: [
+                {
+                    '$ref': '#/components/schemas/StoredParameterComponent'
+                },
+                {
+                    type: 'null'
+                }
+            ]
+        },
+        operator_yaml: {
+            anyOf: [
+                {
+                    '$ref': '#/components/schemas/StoredParameterComponent'
+                },
+                {
+                    type: 'null'
+                }
+            ]
+        }
+    },
+    additionalProperties: false,
+    type: 'object',
+    required: ['dag_id', 'run_id', 'task_id', 'map_index', 'try_number'],
+    title: 'TaskParametersResponse',
+    description: 'Stored, sanitized configuration for one task attempt.'
 } as const;
 
 export const $TaskResponse = {

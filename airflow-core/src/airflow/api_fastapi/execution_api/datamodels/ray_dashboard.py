@@ -24,6 +24,7 @@ from typing import Any
 from pydantic import AwareDatetime, Field, JsonValue, field_validator, model_validator
 
 from airflow.api_fastapi.core_api.base import StrictBaseModel
+from airflow.api_fastapi.core_api.datamodels.task_parameters import ParameterSnapshotPayload
 from airflow.models.ray_dashboard import (
     RAY_DASHBOARD_MAX_METRIC_BATCH_SIZE,
     RAY_DASHBOARD_MAX_SECTION_PAYLOAD_BYTES,
@@ -174,6 +175,7 @@ class RayDashboardIngestionPayload(StrictBaseModel):
     collector_status: str | None = None
     collector_error: str | None = None
     collector_metadata: dict[str, Any] | None = None
+    parameter_snapshot: ParameterSnapshotPayload | None = None
     sections: list[RayDashboardIngestionSectionPayload] = Field(default_factory=list)
 
 

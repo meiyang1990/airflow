@@ -75,6 +75,7 @@ def import_all_models():
     import airflow.models.revoked_token
     import airflow.models.serialized_dag
     import airflow.models.task_instance_ai_diagnosis
+    import airflow.models.task_parameters
     import airflow.models.taskinstancehistory
     import airflow.models.tasklog
     import airflow.models.team

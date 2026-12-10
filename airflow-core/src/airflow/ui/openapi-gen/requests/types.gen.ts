@@ -1170,6 +1170,20 @@ export type MaterializeAssetBody = {
 };
 
 /**
+ * One configuration as loaded by the runtime, before and after overrides.
+ */
+export type ParameterFile = {
+    path: string;
+    source: string;
+    scope?: string;
+    fingerprint?: string;
+    source_yaml: string;
+    effective: {
+        [key: string]: JsonValue;
+    };
+};
+
+/**
  * Request body for Clear Task Instances endpoint.
  */
 export type PatchTaskInstanceBody = {
@@ -1483,6 +1497,25 @@ export type SchedulerInfoResponse = {
 };
 
 /**
+ * A stored component with a server-computed fingerprint.
+ */
+export type StoredParameterComponent = {
+    status: 'pending' | 'captured' | 'failed' | 'not_applicable';
+    collected_at: string;
+    source: string;
+    submitted_present?: boolean | null;
+    submitted?: JsonValue;
+    effective?: {
+    [key: string]: JsonValue;
+} | null;
+    files?: Array<ParameterFile>;
+    error?: string | null;
+    fingerprint: string;
+};
+
+export type status = 'pending' | 'captured' | 'failed' | 'not_applicable';
+
+/**
  * An individual log message.
  */
 export type StructuredLogMessage = {
@@ -1738,6 +1771,21 @@ export type TaskOutletAssetReference = {
     task_id: string;
     created_at: string;
     updated_at: string;
+};
+
+/**
+ * Stored, sanitized configuration for one task attempt.
+ */
+export type TaskParametersResponse = {
+    schema_version?: 1;
+    dag_id: string;
+    run_id: string;
+    task_id: string;
+    map_index: number;
+    try_number: number;
+    sanitized?: boolean;
+    dag_json?: StoredParameterComponent | null;
+    operator_yaml?: StoredParameterComponent | null;
 };
 
 /**
@@ -3269,6 +3317,16 @@ export type GetMappedTaskInstanceTriesData = {
 
 export type GetMappedTaskInstanceTriesResponse = TaskInstanceHistoryCollectionResponse;
 
+export type GetTaskParametersData = {
+    dagId: string;
+    dagRunId: string;
+    mapIndex: number;
+    taskId: string;
+    tryNumber: number;
+};
+
+export type GetTaskParametersResponse = TaskParametersResponse;
+
 export type GetRayDashboardAvailabilityData = {
     dagId: string;
     dagRunId: string;
@@ -3348,6 +3406,7 @@ export type GetTaskInstanceAiResourceAnalysisResponse = TaskInstanceAIResourceAn
 export type GetTaskInstanceAiDiagnosisData = {
     dagId: string;
     dagRunId: string;
+    forceRefresh?: boolean;
     mapIndex: number;
     taskId: string;
     tryNumber: number;
@@ -5901,6 +5960,33 @@ export type $OpenApiTs = {
                  * Successful Response
                  */
                 200: TaskInstanceHistoryCollectionResponse;
+                /**
+                 * Unauthorized
+                 */
+                401: HTTPExceptionResponse;
+                /**
+                 * Forbidden
+                 */
+                403: HTTPExceptionResponse;
+                /**
+                 * Not Found
+                 */
+                404: HTTPExceptionResponse;
+                /**
+                 * Validation Error
+                 */
+                422: HTTPValidationError;
+            };
+        };
+    };
+    '/api/v2/dags/{dag_id}/dagRuns/{dag_run_id}/taskInstances/{task_id}/{map_index}/parameters': {
+        get: {
+            req: GetTaskParametersData;
+            res: {
+                /**
+                 * Successful Response
+                 */
+                200: TaskParametersResponse;
                 /**
                  * Unauthorized
                  */

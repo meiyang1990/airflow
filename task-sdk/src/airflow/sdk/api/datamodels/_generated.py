@@ -27,7 +27,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, RootModel
 
-API_VERSION: Final[str] = "2026-12-08"
+API_VERSION: Final[str] = "2026-12-10"
 
 
 class AssetAliasReferenceAssetEventDagRun(BaseModel):
@@ -175,6 +175,37 @@ class IntermediateTIState(str, Enum):
     UP_FOR_RETRY = "up_for_retry"
     UP_FOR_RESCHEDULE = "up_for_reschedule"
     DEFERRED = "deferred"
+
+
+class Status(str, Enum):
+    PENDING = "pending"
+    CAPTURED = "captured"
+    FAILED = "failed"
+    NOT_APPLICABLE = "not_applicable"
+
+
+class Error(RootModel[str]):
+    root: Annotated[str, Field(max_length=1000, title="Error")]
+
+
+class ParameterFile(BaseModel):
+    """
+    One configuration as loaded by the runtime, before and after overrides.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    path: Annotated[str, Field(max_length=4096, title="Path")]
+    source: Annotated[str, Field(max_length=4096, title="Source")]
+    scope: Annotated[str | None, Field(max_length=255, title="Scope")] = ""
+    fingerprint: Annotated[str | None, Field(max_length=64, title="Fingerprint")] = ""
+    source_yaml: Annotated[str, Field(title="Source Yaml")]
+    effective: Annotated[dict[str, JsonValue], Field(title="Effective")]
+
+
+class SourceTryNumber(RootModel[int]):
+    root: Annotated[int, Field(ge=1, title="Source Try Number")]
 
 
 class PrevSuccessfulDagRunResponse(BaseModel):
@@ -667,6 +698,42 @@ class HTTPValidationError(BaseModel):
     detail: Annotated[list[ValidationError] | None, Field(title="Detail")] = None
 
 
+class ParameterComponent(BaseModel):
+    """
+    A component can be filled progressively until captured.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    status: Annotated[Status, Field(title="Status")]
+    collected_at: Annotated[AwareDatetime, Field(title="Collected At")]
+    source: Annotated[str, Field(max_length=4096, title="Source")]
+    submitted_present: Annotated[bool | None, Field(title="Submitted Present")] = None
+    submitted: JsonValue | None = None
+    effective: Annotated[dict[str, JsonValue] | None, Field(title="Effective")] = None
+    files: Annotated[list[ParameterFile] | None, Field(max_length=20, title="Files")] = None
+    error: Annotated[Error | None, Field(title="Error")] = None
+
+
+class ParameterSnapshotPayload(BaseModel):
+    """
+    Optional components of a single, identified execution attempt.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    schema_version: Annotated[Literal[1], Field(title="Schema Version")] = 1
+    source_try_number: Annotated[SourceTryNumber | None, Field(title="Source Try Number")] = None
+    dag_id: Annotated[str, Field(title="Dag Id")]
+    run_id: Annotated[str, Field(title="Run Id")]
+    task_id: Annotated[str, Field(title="Task Id")]
+    map_index: Annotated[int | None, Field(title="Map Index")] = -1
+    dag_json: ParameterComponent | None = None
+    operator_yaml: ParameterComponent | None = None
+
+
 class RayDashboardIngestionPayload(BaseModel):
     """
     Payload for ingesting Ray Dashboard snapshots from a Ray driver.
@@ -686,6 +753,7 @@ class RayDashboardIngestionPayload(BaseModel):
     collector_status: Annotated[str | None, Field(title="Collector Status")] = None
     collector_error: Annotated[str | None, Field(title="Collector Error")] = None
     collector_metadata: Annotated[dict[str, Any] | None, Field(title="Collector Metadata")] = None
+    parameter_snapshot: ParameterSnapshotPayload | None = None
     sections: Annotated[list[RayDashboardIngestionSectionPayload] | None, Field(title="Sections")] = None
 
 

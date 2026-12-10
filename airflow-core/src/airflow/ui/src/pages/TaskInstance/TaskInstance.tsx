@@ -55,6 +55,7 @@ export const TaskInstance = () => {
       label: RAY_DASHBOARD_TAB_LABEL,
       value: "ray_dashboard",
     },
+    { icon: <PiBracketsCurlyBold />, label: translate("tabs.taskParameters"), value: "task_parameters" },
     { icon: <FiCpu />, label: translate("tabs.aiDiagnosis"), value: "ai_diagnosis" },
     { icon: <FiDatabase />, label: translate("tabs.assetEvents"), value: "asset_events" },
     { icon: <MdOutlineEventNote />, label: translate("tabs.auditLog"), value: "events" },

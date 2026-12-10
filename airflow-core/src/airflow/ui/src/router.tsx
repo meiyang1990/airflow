@@ -58,6 +58,7 @@ import { AssetEvents as TaskInstanceAssetEvents } from "src/pages/TaskInstance/A
 import { Details as TaskInstanceDetails } from "src/pages/TaskInstance/Details";
 import { HITLResponse } from "src/pages/TaskInstance/HITLResponse";
 import { RenderedTemplates } from "src/pages/TaskInstance/RenderedTemplates";
+import { TaskParameters } from "src/pages/TaskInstance/TaskParameters";
 import { TaskInstances } from "src/pages/TaskInstances";
 import { Variables } from "src/pages/Variables";
 import { XCom } from "src/pages/XCom";
@@ -74,6 +75,7 @@ export const taskInstanceRoutes = [
   { element: <Events />, path: "events" },
   { element: <XCom />, path: "xcom" },
   { element: <RayDashboard />, path: "ray_dashboard" },
+  { element: <TaskParameters />, path: "task_parameters" },
   { element: <AIDiagnosis />, path: "ai_diagnosis" },
   { element: <Code />, path: "code" },
   { element: <TaskInstanceDetails />, path: "details" },

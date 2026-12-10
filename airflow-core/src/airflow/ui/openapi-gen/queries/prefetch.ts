@@ -893,6 +893,25 @@ export const prefetchUseTaskInstanceServiceGetMappedTaskInstanceTries = (queryCl
   taskId: string;
 }) => queryClient.prefetchQuery({ queryKey: Common.UseTaskInstanceServiceGetMappedTaskInstanceTriesKeyFn({ dagId, dagRunId, mapIndex, taskId }), queryFn: () => TaskInstanceService.getMappedTaskInstanceTries({ dagId, dagRunId, mapIndex, taskId }) });
 /**
+* Get Task Parameters
+* Read the selected attempt's stored parameters without consulting live configuration.
+* @param data The data for the request.
+* @param data.dagId
+* @param data.dagRunId
+* @param data.taskId
+* @param data.mapIndex
+* @param data.tryNumber
+* @returns TaskParametersResponse Successful Response
+* @throws ApiError
+*/
+export const prefetchUseTaskInstanceServiceGetTaskParameters = (queryClient: QueryClient, { dagId, dagRunId, mapIndex, taskId, tryNumber }: {
+  dagId: string;
+  dagRunId: string;
+  mapIndex: number;
+  taskId: string;
+  tryNumber: number;
+}) => queryClient.prefetchQuery({ queryKey: Common.UseTaskInstanceServiceGetTaskParametersKeyFn({ dagId, dagRunId, mapIndex, taskId, tryNumber }), queryFn: () => TaskInstanceService.getTaskParameters({ dagId, dagRunId, mapIndex, taskId, tryNumber }) });
+/**
 * Get Ray Dashboard Availability
 * Get Ray Dashboard availability for a task instance attempt.
 * @param data The data for the request.
@@ -1047,16 +1066,18 @@ export const prefetchUseTaskInstanceServiceGetTaskInstanceAiResourceAnalysis = (
 * @param data.taskId
 * @param data.mapIndex
 * @param data.tryNumber
+* @param data.forceRefresh
 * @returns TaskInstanceAIDiagnosisResponse Successful Response
 * @throws ApiError
 */
-export const prefetchUseTaskInstanceServiceGetTaskInstanceAiDiagnosis = (queryClient: QueryClient, { dagId, dagRunId, mapIndex, taskId, tryNumber }: {
+export const prefetchUseTaskInstanceServiceGetTaskInstanceAiDiagnosis = (queryClient: QueryClient, { dagId, dagRunId, forceRefresh, mapIndex, taskId, tryNumber }: {
   dagId: string;
   dagRunId: string;
+  forceRefresh?: boolean;
   mapIndex: number;
   taskId: string;
   tryNumber: number;
-}) => queryClient.prefetchQuery({ queryKey: Common.UseTaskInstanceServiceGetTaskInstanceAiDiagnosisKeyFn({ dagId, dagRunId, mapIndex, taskId, tryNumber }), queryFn: () => TaskInstanceService.getTaskInstanceAiDiagnosis({ dagId, dagRunId, mapIndex, taskId, tryNumber }) });
+}) => queryClient.prefetchQuery({ queryKey: Common.UseTaskInstanceServiceGetTaskInstanceAiDiagnosisKeyFn({ dagId, dagRunId, forceRefresh, mapIndex, taskId, tryNumber }), queryFn: () => TaskInstanceService.getTaskInstanceAiDiagnosis({ dagId, dagRunId, forceRefresh, mapIndex, taskId, tryNumber }) });
 /**
 * Get Latest Task Instance Ai Diagnosis History
 * Get the latest stored AI diagnosis for a task instance without generating a new one.

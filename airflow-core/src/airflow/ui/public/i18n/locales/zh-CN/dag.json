@@ -248,10 +248,29 @@
     "runs": "执行记录",
     "taskInstances": "任务实例",
     "tasks": "任务",
-    "xcom": "XCom"
+    "xcom": "XCom",
+    "taskParameters": "任务参数"
   },
   "taskGroups": {
     "collapseAll": "收起所有任务分组",
     "expandAll": "展开所有任务分组"
+  },
+  "taskParameters": {
+    "title": "任务参数",
+    "dag_json": "DAG JSON 参数",
+    "operator_yaml": "算子 YAML 参数",
+    "sanitized": "本次运行的只读快照，敏感值已脱敏。不包含针对单条输入动态展开的参数。",
+    "missing": "本次尝试未采集参数快照。",
+    "loadError": "无法加载参数，请检查访问权限及所选尝试。",
+    "submitted": "提交的 json_conf",
+    "effective": "运行时有效配置",
+    "sourceYaml": "原始 YAML（已脱敏）",
+    "notProvided": "未提供",
+    "states": {
+      "pending": "采集中（尚不完整）",
+      "captured": "已采集",
+      "failed": "采集不完整或失败",
+      "not_applicable": "不适用"
+    }
   }
 }

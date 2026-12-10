@@ -86,6 +86,7 @@ from airflow.models.ray_dashboard import (
     add_ray_dashboard_snapshot,
     upsert_ray_dashboard_task_instance,
 )
+from airflow.models.task_parameters import ParameterSnapshotConflict, store_task_parameters
 from airflow.models.taskinstance import TaskInstance as TI, _stop_remaining_tasks
 from airflow.models.taskinstancehistory import TaskInstanceHistory as TIH
 from airflow.models.taskreschedule import TaskReschedule
@@ -745,7 +746,7 @@ def ingest_ray_dashboard_snapshots(
 ) -> RayDashboardIngestionResponse:
     """Ingest Ray Dashboard section snapshots collected by a Ray driver."""
     bind_contextvars(ti_id=str(task_instance_id))
-    task_instance = session.scalar(select(TI).where(TI.id == task_instance_id))
+    task_instance = session.scalar(select(TI).where(TI.id == task_instance_id).with_for_update())
     if task_instance is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Task Instance not found")
 
@@ -764,6 +765,24 @@ def ingest_ray_dashboard_snapshots(
             status.HTTP_403_FORBIDDEN,
             "Ray Dashboard ingestion token does not match task instance try number",
         )
+
+    if payload.parameter_snapshot is not None:
+        parameters = payload.parameter_snapshot
+        if (parameters.dag_id, parameters.run_id, parameters.task_id, parameters.map_index) != (
+            task_instance.dag_id,
+            task_instance.run_id,
+            task_instance.task_id,
+            task_instance.map_index,
+        ):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Parameter snapshot identity mismatch")
+        try:
+            snapshot = store_task_parameters(task_instance=task_instance, payload=payload, session=session)
+        except ParameterSnapshotConflict as error:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from error
+        if not payload.sections and not any(
+            (payload.ray_job_id, payload.dashboard_url, payload.collector_status)
+        ):
+            return RayDashboardIngestionResponse(dashboard_id="", updated_at=snapshot.updated_at, snapshots=0)
 
     dashboard = upsert_ray_dashboard_task_instance(
         dag_id=task_instance.dag_id,

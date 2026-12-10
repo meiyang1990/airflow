@@ -42,6 +42,7 @@ from airflow.models.ray_dashboard import (
     upsert_ray_dashboard_task_instance,
 )
 from airflow.models.renderedtifields import RenderedTaskInstanceFields as RTIF
+from airflow.models.task_parameters import TaskParameterSnapshot
 from airflow.models.taskinstancehistory import TaskInstanceHistory
 from airflow.models.taskmap import TaskMap
 from airflow.models.trigger import Trigger
@@ -6668,3 +6669,58 @@ class TestTaskInstanceAIDiagnosis:
         assert response.status_code == 403
         auth_manager.assert_called_once()
         is_authorized_dag.assert_called_once()
+
+
+class TestTaskParameters:
+    def teardown_method(self):
+        clear_db_runs()
+
+    @staticmethod
+    def _url(ti, attempt=None):
+        return (
+            f"/dags/{ti.dag_id}/dagRuns/{ti.run_id}/taskInstances/"
+            f"{ti.task_id}/{ti.map_index}/parameters?try_number={attempt or ti.try_number}"
+        )
+
+    def test_missing_and_captured_parameters(self, test_client, session, create_task_instance):
+        ti = create_task_instance(task_id="parameter_read", state=State.RUNNING)
+        ti.try_number = 1
+        session.commit()
+        response = test_client.get(self._url(ti))
+        assert response.status_code == 200
+        assert response.json()["dag_json"] is None
+        snapshot = TaskParameterSnapshot(
+            dag_id=ti.dag_id,
+            run_id=ti.run_id,
+            task_id=ti.task_id,
+            map_index=ti.map_index,
+            try_number=ti.try_number,
+            dag_json={
+                "status": "captured",
+                "effective": {"count": 42},
+                "collected_at": "2026-12-10T00:00:00Z",
+                "source": "submission",
+                "fingerprint": "test",
+            },
+        )
+        session.add(snapshot)
+        session.commit()
+        response = test_client.get(self._url(ti))
+        assert response.status_code == 200
+        assert response.json()["dag_json"]["effective"] == {"count": 42}
+        assert test_client.get(self._url(ti, ti.try_number + 1)).status_code == 404
+        TaskInstanceHistory.record_ti(ti, session=session)
+        previous_try = ti.try_number
+        ti.try_number += 1
+        session.commit()
+        historical = test_client.get(self._url(ti, previous_try))
+        assert historical.status_code == 200
+        assert historical.json()["dag_json"]["effective"] == {"count": 42}
+
+    def test_unauthorized(self, unauthorized_test_client):
+        assert (
+            unauthorized_test_client.get(
+                "/dags/example/dagRuns/run/taskInstances/task/-1/parameters?try_number=1"
+            ).status_code
+            == 403
+        )
