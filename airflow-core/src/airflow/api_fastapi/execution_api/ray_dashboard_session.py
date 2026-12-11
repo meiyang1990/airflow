@@ -30,6 +30,8 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
 from airflow import settings
+from airflow.api_fastapi.execution_api.datamodels.ray_dashboard import RayDashboardIngestionPayload
+from airflow.models.task_parameters import TaskParameterSnapshot
 from airflow.models.taskinstance import TaskInstance
 from airflow.utils.sqlalchemy import is_lock_not_available_error
 
@@ -91,15 +93,7 @@ def _get_ray_dashboard_session() -> Generator[Session, None, None]:
         with _create_dashboard_session() as session:
             yield session
             session.flush()
-            if expected := session.info.get("ray_dashboard_attempt"):
-                task_instance_id, try_number = expected
-                current = session.scalar(
-                    select(TaskInstance.try_number).where(TaskInstance.id == task_instance_id)
-                )
-                if current != try_number:
-                    raise HTTPException(
-                        status.HTTP_403_FORBIDDEN, "Task instance attempt changed during ingestion"
-                    )
+            _validate_attempt(session=session)
     except (StaleDataError, TimeoutError) as error:
         raise _busy() from error
     except IntegrityError as error:
@@ -125,3 +119,48 @@ def _get_ray_dashboard_session() -> Generator[Session, None, None]:
 
 
 RayDashboardSessionDep = Annotated[Session, Depends(_get_ray_dashboard_session, scope="function")]
+
+
+def _validate_attempt(*, session: Session) -> None:
+    if expected := session.info.get("ray_dashboard_attempt"):
+        task_instance_id, try_number = expected
+        current = session.scalar(select(TaskInstance.try_number).where(TaskInstance.id == task_instance_id))
+        if current != try_number:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Task instance attempt changed during ingestion")
+
+
+def _get_ray_dashboard_ingestion_session(
+    payload: RayDashboardIngestionPayload,
+) -> Generator[Session, None, None]:
+    parameters = payload.parameter_snapshot
+    if (
+        parameters is not None
+        and parameters.operator_yaml is not None
+        and parameters.dag_json is None
+        and not payload.sections
+        and not any((payload.ray_job_id, payload.dashboard_url, payload.collector_status))
+    ):
+        # A completed shared YAML snapshot needs only a read. Duplicate actors
+        # must not compete with telemetry writers for admission slots.
+        with _create_dashboard_session() as session:
+            stored = session.scalar(
+                select(TaskParameterSnapshot).filter_by(
+                    dag_id=parameters.dag_id,
+                    run_id=parameters.run_id,
+                    task_id=parameters.task_id,
+                    map_index=parameters.map_index,
+                )
+            )
+            if stored is not None and (stored.operator_yaml or {}).get("status") in {
+                "captured",
+                "not_applicable",
+            }:
+                yield session
+                _validate_attempt(session=session)
+                return
+    yield from _get_ray_dashboard_session()
+
+
+RayDashboardIngestionSessionDep = Annotated[
+    Session, Depends(_get_ray_dashboard_ingestion_session, scope="function")
+]

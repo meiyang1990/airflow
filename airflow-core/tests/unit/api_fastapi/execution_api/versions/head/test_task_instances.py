@@ -252,6 +252,60 @@ class TestRayDashboardIngestion:
             slots.release()
         assert client.post(url, json=body).status_code == 201
 
+    @pytest.mark.parametrize("status", ["pending", "captured", "failed"])
+    def test_complete_yaml_accepts_later_actors_without_write_admission(
+        self, client, exec_app, session, create_task_instance, status
+    ):
+        ti = create_task_instance(task_id="shared_yaml_actor", state=State.RUNNING)
+        session.commit()
+        _set_ray_dashboard_ingestion_token(exec_app, ti)
+        identity = dict(dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id, map_index=ti.map_index)
+        body = {
+            "try_number": ti.try_number,
+            "parameter_snapshot": {
+                **identity,
+                "operator_yaml": {
+                    "status": "captured",
+                    "source": "ray_runtime",
+                    "collected_at": "2026-12-11T00:00:00Z",
+                    "files": [
+                        {
+                            "source": "package",
+                            "path": "first.yaml",
+                            "source_yaml": "count: 1",
+                            "effective": {},
+                        }
+                    ],
+                },
+            },
+        }
+        url = f"/execution/task-instances/{ti.id}/ray-dashboard/ingest"
+        assert client.post(url, json=body).status_code == 201
+        stored = session.scalar(select(TaskParameterSnapshot).filter_by(**identity))
+        original, updated_at = stored.operator_yaml, stored.updated_at
+        body["parameter_snapshot"]["operator_yaml"].update(
+            status=status, error="another actor failed", files=[]
+        )
+        slots = ray_dashboard_session._write_slots
+        assert slots.acquire(blocking=False)
+        assert slots.acquire(blocking=False)
+        try:
+            with mock.patch("airflow.models.task_parameters.sanitize_parameters", autospec=True) as sanitize:
+                response = client.post(url, json=body)
+                assert response.status_code == 201, response.json()
+                sanitize.assert_not_called()
+            # A completed snapshot must still enforce the current attempt and identity.
+            assert client.post(url, json={**body, "try_number": ti.try_number + 1}).status_code == 403
+            body["parameter_snapshot"]["task_id"] = "other-task"
+            assert client.post(url, json=body).status_code == 503
+        finally:
+            slots.release()
+            slots.release()
+        assert client.post(url, json=body).status_code == 403
+        session.expire_all()
+        assert stored.operator_yaml == original
+        assert stored.updated_at == updated_at
+
     def test_parameter_cas_retries_preserve_concurrent_files(
         self, client, exec_app, session, create_task_instance
     ):

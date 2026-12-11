@@ -71,7 +71,10 @@ from airflow.api_fastapi.execution_api.datamodels.taskinstance import (
     TISuccessStatePayload,
     TITerminalStatePayload,
 )
-from airflow.api_fastapi.execution_api.ray_dashboard_session import RayDashboardSessionDep
+from airflow.api_fastapi.execution_api.ray_dashboard_session import (
+    RayDashboardIngestionSessionDep,
+    RayDashboardSessionDep,
+)
 from airflow.api_fastapi.execution_api.ray_dashboard_tokens import (
     RAY_DASHBOARD_STATIC_INGESTION_CLAIM,
     validate_ray_dashboard_ingestion_claims,
@@ -746,7 +749,7 @@ def put_ray_dashboard_metadata(
 def ingest_ray_dashboard_snapshots(
     task_instance_id: UUID,
     payload: RayDashboardIngestionPayload,
-    session: RayDashboardSessionDep,
+    session: RayDashboardIngestionSessionDep,
     token=CurrentTIToken,
 ) -> RayDashboardIngestionResponse:
     """Ingest Ray Dashboard section snapshots collected by a Ray driver."""

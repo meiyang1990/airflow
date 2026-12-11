@@ -230,11 +230,55 @@ def test_yaml_fragments_merge_without_overwriting_files(session, create_task_ins
         assert write([first]).operator_yaml == original
         assert write([], "captured").operator_yaml == original
         assert write([{**first, "effective": {"count": 9}}]).operator_yaml == original
-        with pytest.raises(ParameterSnapshotConflict):
-            write([file("third.yaml")])
+        assert write([file("third.yaml")]).operator_yaml == original
     finally:
         session.rollback()
         clear_db_runs()
+
+
+@pytest.mark.db_test
+@pytest.mark.parametrize("status", ["pending", "captured", "failed", "not_applicable"])
+def test_complete_shared_yaml_ignores_later_actor_reports(session, create_task_instance, status):
+    ti = create_task_instance(task_id="shared_yaml_complete", state=State.RUNNING)
+    identity = dict(dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id, map_index=ti.map_index)
+    component = {
+        "status": "captured",
+        "source": "ray_runtime",
+        "collected_at": "2026-12-11T00:00:00Z",
+        "files": [{"path": "first.yaml", "source": "package", "source_yaml": "count: 1", "effective": {}}],
+    }
+
+    def write(value):
+        return store_task_parameters(
+            task_instance=ti,
+            payload=RayDashboardIngestionPayload.model_validate(
+                {"try_number": ti.try_number, "parameter_snapshot": {**identity, "operator_yaml": value}}
+            ),
+            session=session,
+        )
+
+    saved = write(component)
+    original, updated_at = saved.operator_yaml, saved.updated_at
+    with (
+        mock.patch("airflow.models.task_parameters.sanitize_parameters", autospec=True) as sanitize,
+        mock.patch("airflow.models.task_parameters.parameter_fingerprint", autospec=True) as fingerprint,
+        mock.patch.object(session, "flush", autospec=True) as flush,
+    ):
+        duplicate = write(
+            {
+                **component,
+                "status": status,
+                "error": "another actor failed",
+                "effective": {"different": True},
+                "files": [{**component["files"][0], "path": "other.yaml"}],
+            }
+        )
+        sanitize.assert_not_called()
+        fingerprint.assert_not_called()
+        flush.assert_not_called()
+    assert duplicate.operator_yaml == original
+    assert duplicate.updated_at == updated_at
+    assert not session.is_modified(duplicate)
 
 
 @pytest.mark.db_test

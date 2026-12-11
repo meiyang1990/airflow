@@ -195,6 +195,8 @@ def store_task_parameters(
             continue
         previous = getattr(snapshot, key)
         if previous is not None and key == "operator_yaml":
+            if previous["status"] in {"captured", "not_applicable"}:
+                continue
             previous_files = {(f["source"], f["path"], f["scope"]): f for f in previous["files"]}
             if (
                 component.status == "pending"
@@ -243,11 +245,6 @@ def store_task_parameters(
         if previous is not None and key == "operator_yaml":
             previous_files = {(f["source"], f["path"], f["scope"]): f for f in previous["files"]}
             incoming_files = {(f["source"], f["path"], f["scope"]): f for f in safe["files"]}
-            if previous["status"] in {"captured", "not_applicable"}:
-                if any(identity not in previous_files for identity in incoming_files):
-                    raise ParameterSnapshotConflict("Cannot append to a completed YAML snapshot")
-                if safe["status"] == "pending":
-                    continue
             for file_identity, file in incoming_files.items():
                 previous_files.setdefault(file_identity, file)
             safe["files"] = list(previous_files.values())
