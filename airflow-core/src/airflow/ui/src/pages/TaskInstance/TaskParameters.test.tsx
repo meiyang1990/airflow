@@ -16,9 +16,11 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "@testing-library/jest-dom";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import axios from "axios";
+import { type PropsWithChildren, useMemo } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -41,7 +43,7 @@ vi.mock("react-router-dom", async () => {
 });
 vi.mock("src/components/TaskTrySelect", () => ({ TaskTrySelect: () => undefined }));
 
-const identity = { dag_id: "dag", map_index: -1, run_id: "run", task_id: "task", try_number: 1 };
+const identity = { dag_id: "dag", map_index: -1, run_id: "run", task_id: "task" };
 const component = {
   collected_at: "2026-12-10T00:00:00Z",
   effective: { input: "historical-input" },
@@ -51,6 +53,32 @@ const component = {
   status: "captured",
   submitted: { input: "submitted-input" },
   submitted_present: true,
+};
+
+const TestWrapper = ({ children }: PropsWithChildren) => {
+  const client = useMemo(
+    () => new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } }),
+    [],
+  );
+
+  return (
+    <Wrapper>
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    </Wrapper>
+  );
+};
+
+const mockSnapshot = (data: { dag_json: unknown; operator_yaml: unknown }) => {
+  vi.mocked(axios.get).mockImplementation((url) =>
+    Promise.resolve({
+      data: {
+        ...identity,
+        ...(url.endsWith("/json_conf")
+          ? { json_conf: data.dag_json }
+          : { operator_yaml: data.operator_yaml }),
+      },
+    }),
+  );
 };
 
 describe("TaskParameters", () => {
@@ -65,31 +93,25 @@ describe("TaskParameters", () => {
     vi.mocked(queries.useTaskInstanceServiceGetMappedTaskInstance).mockReturnValue({
       data: { try_number: 1 },
     } as unknown as ReturnType<typeof queries.useTaskInstanceServiceGetMappedTaskInstance>);
-    vi.mocked(axios.get).mockResolvedValue({
-      data: { ...identity, dag_json: component, operator_yaml: null },
-    });
+    mockSnapshot({ dag_json: component, operator_yaml: null });
   });
 
   it("shows submitted and effective JSON without requiring Ray data", async () => {
-    render(<TaskParameters />, { wrapper: Wrapper });
+    render(<TaskParameters />, { wrapper: TestWrapper });
     expect(await screen.findByText(/historical-input/u)).toBeInTheDocument();
     expect(screen.getByText(/submitted-input/u)).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "任务参数" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "运行时有效配置" })).toBeInTheDocument();
-    expect(axios.get).toHaveBeenCalledWith(expect.stringContaining("/task/-1/parameters"), {
-      params: { try_number: 1 },
-    });
+    expect(axios.get).toHaveBeenCalledWith(expect.stringContaining("/task/-1/parameters/json_conf"));
+    expect(axios.get).toHaveBeenCalledWith(expect.stringContaining("/task/-1/parameters/operator_yaml"));
   });
 
   it("formats string JSON and highlights both JSON sections", async () => {
-    vi.mocked(axios.get).mockResolvedValue({
-      data: {
-        ...identity,
-        dag_json: { ...component, submitted: '{"input":"serialized-input","enabled":true}' },
-        operator_yaml: null,
-      },
+    mockSnapshot({
+      dag_json: { ...component, submitted: '{"input":"serialized-input","enabled":true}' },
+      operator_yaml: null,
     });
-    const { container } = render(<TaskParameters />, { wrapper: Wrapper });
+    const { container } = render(<TaskParameters />, { wrapper: TestWrapper });
 
     await screen.findByText(/serialized-input/u);
     const blocks = container.querySelectorAll("code.language-json");
@@ -102,40 +124,35 @@ describe("TaskParameters", () => {
   });
 
   it("keeps invalid JSON text visible without breaking the page", async () => {
-    vi.mocked(axios.get).mockResolvedValue({
-      data: { ...identity, dag_json: { ...component, submitted: "invalid-json-input" }, operator_yaml: null },
-    });
-    render(<TaskParameters />, { wrapper: Wrapper });
+    mockSnapshot({ dag_json: { ...component, submitted: "invalid-json-input" }, operator_yaml: null });
+    render(<TaskParameters />, { wrapper: TestWrapper });
     expect(await screen.findByText(/invalid-json-input/u)).toBeInTheDocument();
   });
 
   it("shows a missing state instead of current configuration", async () => {
-    vi.mocked(axios.get).mockResolvedValue({ data: { ...identity, dag_json: null, operator_yaml: null } });
-    render(<TaskParameters />, { wrapper: Wrapper });
-    expect(await screen.findAllByText("本次尝试未采集参数快照。")).toHaveLength(2);
+    mockSnapshot({ dag_json: null, operator_yaml: null });
+    render(<TaskParameters />, { wrapper: TestWrapper });
+    expect(await screen.findAllByText("该任务实例尚未采集参数快照。")).toHaveLength(2);
     expect(screen.queryByText(/historical-input/u)).not.toBeInTheDocument();
   });
 
   it("shows YAML source and effective overrides", async () => {
-    vi.mocked(axios.get).mockResolvedValue({
-      data: {
-        ...identity,
-        dag_json: null,
-        operator_yaml: {
-          ...component,
-          files: [
-            {
-              effective: { count: 4 },
-              path: "configs/actual.yaml",
-              scope: "0",
-              source: "runtime_package",
-              source_yaml: "count: 2",
-            },
-          ],
-        },
+    mockSnapshot({
+      dag_json: null,
+      operator_yaml: {
+        ...component,
+        files: [
+          {
+            effective: { count: 4 },
+            path: "configs/actual.yaml",
+            scope: "0",
+            source: "runtime_package",
+            source_yaml: "count: 2",
+          },
+        ],
       },
     });
-    const { container } = render(<TaskParameters />, { wrapper: Wrapper });
+    const { container } = render(<TaskParameters />, { wrapper: TestWrapper });
 
     expect(await screen.findByText(/configs\/actual.yaml/u)).toBeInTheDocument();
     const blocks = container.querySelectorAll("code.language-yaml");
@@ -153,32 +170,48 @@ describe("TaskParameters", () => {
     ["failed", "采集不完整或失败"],
     ["not_applicable", "不适用"],
   ])("shows the %s collection state", async (status, label) => {
-    vi.mocked(axios.get).mockResolvedValue({
-      data: { ...identity, dag_json: null, operator_yaml: { ...component, status } },
-    });
-    render(<TaskParameters />, { wrapper: Wrapper });
+    mockSnapshot({ dag_json: null, operator_yaml: { ...component, status } });
+    render(<TaskParameters />, { wrapper: TestWrapper });
     expect(await screen.findByText(label)).toBeInTheDocument();
   });
 
-  it("does not render a previous attempt response after switching", async () => {
-    let deliver: ((result: unknown) => void) | undefined;
+  it("keeps the same parameters when the attempt changes", async () => {
+    const view = render(<TaskParameters />, { wrapper: TestWrapper });
 
-    vi.mocked(axios.get).mockReturnValueOnce(
-      new Promise((resolve) => {
-        deliver = resolve;
-      }),
-    );
-    const view = render(<TaskParameters />, { wrapper: Wrapper });
-
-    await waitFor(() => expect(axios.get).toHaveBeenCalledTimes(1));
+    await screen.findByText(/historical-input/u);
+    expect(axios.get).toHaveBeenCalledTimes(2);
     vi.mocked(useSearchParams).mockReturnValue([new URLSearchParams({ try_number: "2" }), vi.fn()]);
-    vi.mocked(axios.get).mockResolvedValue({
-      data: { ...identity, dag_json: null, operator_yaml: null, try_number: 2 },
-    });
+    vi.mocked(queries.useTaskInstanceServiceGetMappedTaskInstance).mockReturnValue({
+      data: { try_number: 2 },
+    } as unknown as ReturnType<typeof queries.useTaskInstanceServiceGetMappedTaskInstance>);
     view.rerender(<TaskParameters />);
-    await screen.findAllByText("本次尝试未采集参数快照。");
-    expect(deliver).toBeTypeOf("function");
-    deliver?.({ data: { ...identity, dag_json: component, operator_yaml: null } });
-    await waitFor(() => expect(screen.queryByText(/historical-input/u)).not.toBeInTheDocument());
+    expect(screen.getByText(/historical-input/u)).toBeInTheDocument();
+    expect(axios.get).toHaveBeenCalledTimes(2);
+    expect(useSearchParams).not.toHaveBeenCalled();
+  });
+
+  it("shows no snapshot before runtime capture without requiring an attempt number", async () => {
+    mockSnapshot({ dag_json: null, operator_yaml: null });
+    vi.mocked(queries.useTaskInstanceServiceGetMappedTaskInstance).mockReturnValue({
+      data: { try_number: 0 },
+    } as unknown as ReturnType<typeof queries.useTaskInstanceServiceGetMappedTaskInstance>);
+    render(<TaskParameters />, { wrapper: TestWrapper });
+    expect(await screen.findAllByText("该任务实例尚未采集参数快照。")).toHaveLength(2);
+    expect(axios.get).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows a Chinese error when a component request fails", async () => {
+    vi.mocked(axios.get).mockRejectedValue(new Error("Forbidden"));
+    render(<TaskParameters />, { wrapper: TestWrapper });
+    expect(await screen.findByRole("alert")).toHaveTextContent("无法加载参数，请检查访问权限。");
+  });
+
+  it("rejects snapshots belonging to another task instance", async () => {
+    vi.mocked(axios.get).mockResolvedValue({
+      data: { ...identity, json_conf: component, task_id: "other-task" },
+    });
+    render(<TaskParameters />, { wrapper: TestWrapper });
+    expect(await screen.findByRole("alert")).toHaveTextContent("无法加载参数，请检查访问权限。");
+    expect(screen.queryByText(/historical-input/u)).not.toBeInTheDocument();
   });
 });

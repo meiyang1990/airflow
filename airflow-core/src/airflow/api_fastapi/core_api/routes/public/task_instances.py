@@ -95,7 +95,11 @@ from airflow.api_fastapi.core_api.datamodels.task_instances import (
     TaskInstanceResponse,
     TaskInstancesBatchBody,
 )
-from airflow.api_fastapi.core_api.datamodels.task_parameters import TaskParametersResponse
+from airflow.api_fastapi.core_api.datamodels.task_parameters import (
+    TaskJsonConfResponse,
+    TaskOperatorYamlResponse,
+    TaskParametersResponse,
+)
 from airflow.api_fastapi.core_api.openapi.exceptions import create_openapi_http_exception_doc
 from airflow.api_fastapi.core_api.security import GetUserDep, ReadableTIFilterDep, requires_access_dag
 from airflow.api_fastapi.core_api.services.public.task_instance_ai_diagnosis import (
@@ -585,20 +589,101 @@ def get_task_parameters(
     task_id: str,
     map_index: int,
     try_number: Annotated[int, Query(ge=1)],
+    *,
     session: SessionDep,
 ) -> TaskParametersResponse:
-    """Read the selected attempt's stored parameters without consulting live configuration."""
+    """Read instance-bound parameters after validating the requested attempt for compatibility."""
     identity = dict(dag_id=dag_id, run_id=dag_run_id, task_id=task_id, map_index=map_index)
     current = session.scalar(select(TI).filter_by(**identity))
     historical = session.scalar(select(TIH.try_number).filter_by(**identity, try_number=try_number))
     if current is None or (current.try_number != try_number and historical is None):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Task Instance attempt not found")
-    snapshot = session.scalar(select(TaskParameterSnapshot).filter_by(**identity, try_number=try_number))
+    snapshot = session.scalar(select(TaskParameterSnapshot).filter_by(**identity))
     return TaskParametersResponse(
         **identity,
         try_number=try_number,
         dag_json=sanitize_parameters(snapshot.dag_json) if snapshot else None,
         operator_yaml=sanitize_parameters(snapshot.operator_yaml) if snapshot else None,
+    )
+
+
+def _get_task_parameter_component(
+    dag_id: str,
+    dag_run_id: str,
+    task_id: str,
+    map_index: int,
+    component: Literal["dag_json", "operator_yaml"],
+    *,
+    session: SessionDep,
+) -> dict | None:
+    """Read the instance-bound component without selecting an execution attempt."""
+    identity = dict(dag_id=dag_id, run_id=dag_run_id, task_id=task_id, map_index=map_index)
+    if session.scalar(select(TI.id).filter_by(**identity)) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Task Instance not found")
+    column = getattr(TaskParameterSnapshot, component)
+    value = session.scalar(select(column).filter_by(**identity))
+    return sanitize_parameters(value)
+
+
+@task_instances_router.get(
+    task_instances_prefix + "/{task_id}/{map_index}/parameters/json_conf",
+    responses=create_openapi_http_exception_doc([status.HTTP_404_NOT_FOUND]),
+    dependencies=[Depends(requires_access_dag(method="GET", access_entity=DagAccessEntity.TASK_INSTANCE))],
+)
+def get_task_json_conf(
+    dag_id: str,
+    dag_run_id: str,
+    task_id: str,
+    map_index: int,
+    *,
+    session: SessionDep,
+) -> TaskJsonConfResponse:
+    """Read the submitted and effective json_conf bound to this task instance, independent of retries."""
+    component = _get_task_parameter_component(
+        dag_id=dag_id,
+        dag_run_id=dag_run_id,
+        task_id=task_id,
+        map_index=map_index,
+        component="dag_json",
+        session=session,
+    )
+    return TaskJsonConfResponse(
+        dag_id=dag_id,
+        run_id=dag_run_id,
+        task_id=task_id,
+        map_index=map_index,
+        json_conf=component,
+    )
+
+
+@task_instances_router.get(
+    task_instances_prefix + "/{task_id}/{map_index}/parameters/operator_yaml",
+    responses=create_openapi_http_exception_doc([status.HTTP_404_NOT_FOUND]),
+    dependencies=[Depends(requires_access_dag(method="GET", access_entity=DagAccessEntity.TASK_INSTANCE))],
+)
+def get_task_operator_yaml(
+    dag_id: str,
+    dag_run_id: str,
+    task_id: str,
+    map_index: int,
+    *,
+    session: SessionDep,
+) -> TaskOperatorYamlResponse:
+    """Read the operator YAML bound to this task instance, independent of retries."""
+    component = _get_task_parameter_component(
+        dag_id=dag_id,
+        dag_run_id=dag_run_id,
+        task_id=task_id,
+        map_index=map_index,
+        component="operator_yaml",
+        session=session,
+    )
+    return TaskOperatorYamlResponse(
+        dag_id=dag_id,
+        run_id=dag_run_id,
+        task_id=task_id,
+        map_index=map_index,
+        operator_yaml=component,
     )
 
 

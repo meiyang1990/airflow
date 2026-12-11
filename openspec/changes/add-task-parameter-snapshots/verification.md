@@ -2,6 +2,36 @@
 
 # 任务参数快照验证记录
 
+## 2026-12-11 已保存字段覆盖防护补充
+
+修复两个有效载荷边界：submitted_present 未填写时，已有非 null submitted 值仍不可被重试替换；JSON 与 YAML 组件级 effective 均只能在缺失时补齐。pending/failed 的已知 submitted 在补齐时取得正向存在标记，已完成组件则保留原标记以保证重复上传幂等。YAML 文件快速去重在存在待补齐组件字段时继续执行字段合并，不吞掉新字段。
+
+历史迁移按相同已知值规则保留首次 submitted/effective；新增完整 upgrade 回归覆盖空对象、空列表、false、0、空字符串和明确提供的 null，并逐条检查原始尝试数据未修改。
+
+本轮经 Breeze Python 3.11 / SQLite 验证：136 项后端测试通过（模型、公共 GET、新旧 Execution API、固定 token 和 24 项完整迁移测试）；airflow_dags 固定 token 生产端 3 项通过；mypy 检查 2 个源文件无错误；变更 Python 的 ruff 格式及检查通过。此轮未改动前端或 API 载荷结构，无需重新生成客户端；未执行生产部署及 PostgreSQL/MySQL 回归。第 10 节三项修复工作已完成。
+
+## 2026-12-11 实例绑定修复（当前行为）
+
+按用户最终澄清，参数在任务运行后采集保存，不在触发时保存；不改变业务执行输入。新表 task_instance_parameter_snapshot 仅以 dag_id/run_id/task_id/map_index 绑定，所有尝试共用。运行时上报仍校验当前尝试及既有固定 token。
+
+两个独立 GET 直接查询实例记录，不再按尝试挑选最早非空组件。未完成的 JSON/YAML 可跨重试补齐，已有 submitted/effective JSON 和 YAML 文件保持不变。增量迁移 e14f9927d321 合并旧记录并保留原始尝试表。降级不会将升级后新增的实例记录回写旧表，因此应用回滚应保留数据库中的新表。
+
+| 本轮检查 | 结果 |
+| --- | --- |
+| 模型、公共参数 GET、TestRayDashboardIngestion、新旧 Execution API 版本、迁移 | 86 passed（Breeze Python 3.11 / SQLite） |
+| airflow_dags 固定 token 回归（未修改生产端源码） | 3 passed，199 deselected（Breeze） |
+| 任务参数 Tab | 13 passed |
+| 模型和参数 datamodel 的 mypy | 2 source files，无错误 |
+| TypeScript、ESLint、变更 Python 的 ruff | 通过 |
+| OpenAPI、UI 客户端、Task SDK 模型 | 按生成流程更新 |
+| OpenSpec 严格校验 | 通过 |
+
+新增回归覆盖运行前无快照、重试共享单条记录、JSON 冲突拒绝、pending/failed 跨重试补齐且保留旧文件、授权与脱敏、过期尝试拒绝，以及历史迁移/降级保留原尝试数据。测试副本已移除。
+
+本轮没有执行生产部署、真实业务重算或 PostgreSQL/MySQL 回归。原任务 6.6 的真实试运行仍未执行；第 9 节本次六项修复工作已完成。
+
+以下为此前按尝试保存实现的历史验证记录，当前行为以上述修订为准。
+
 ## 实现范围
 
 - Airflow Core：复合尝试主键快照表、增量迁移 `d734b51f901a`、分组件不可变/幂等写入、敏感值过滤、载荷限额、历史清理，以及带任务授权的读取 API。

@@ -1764,6 +1764,32 @@ export type TaskInstancesLogResponse = {
 };
 
 /**
+ * Submitted and effective json_conf bound to a task instance.
+ */
+export type TaskJsonConfResponse = {
+    schema_version?: 1;
+    dag_id: string;
+    run_id: string;
+    task_id: string;
+    map_index: number;
+    sanitized?: boolean;
+    json_conf?: StoredParameterComponent | null;
+};
+
+/**
+ * Operator YAML files and effective configuration bound to a task instance.
+ */
+export type TaskOperatorYamlResponse = {
+    schema_version?: 1;
+    dag_id: string;
+    run_id: string;
+    task_id: string;
+    map_index: number;
+    sanitized?: boolean;
+    operator_yaml?: StoredParameterComponent | null;
+};
+
+/**
  * Task outlet reference serializer for assets.
  */
 export type TaskOutletAssetReference = {
@@ -1782,8 +1808,8 @@ export type TaskParametersResponse = {
     run_id: string;
     task_id: string;
     map_index: number;
-    try_number: number;
     sanitized?: boolean;
+    try_number: number;
     dag_json?: StoredParameterComponent | null;
     operator_yaml?: StoredParameterComponent | null;
 };
@@ -3326,6 +3352,24 @@ export type GetTaskParametersData = {
 };
 
 export type GetTaskParametersResponse = TaskParametersResponse;
+
+export type GetTaskJsonConfData = {
+    dagId: string;
+    dagRunId: string;
+    mapIndex: number;
+    taskId: string;
+};
+
+export type GetTaskJsonConfResponse = TaskJsonConfResponse;
+
+export type GetTaskOperatorYamlData = {
+    dagId: string;
+    dagRunId: string;
+    mapIndex: number;
+    taskId: string;
+};
+
+export type GetTaskOperatorYamlResponse = TaskOperatorYamlResponse;
 
 export type GetRayDashboardAvailabilityData = {
     dagId: string;
@@ -5987,6 +6031,60 @@ export type $OpenApiTs = {
                  * Successful Response
                  */
                 200: TaskParametersResponse;
+                /**
+                 * Unauthorized
+                 */
+                401: HTTPExceptionResponse;
+                /**
+                 * Forbidden
+                 */
+                403: HTTPExceptionResponse;
+                /**
+                 * Not Found
+                 */
+                404: HTTPExceptionResponse;
+                /**
+                 * Validation Error
+                 */
+                422: HTTPValidationError;
+            };
+        };
+    };
+    '/api/v2/dags/{dag_id}/dagRuns/{dag_run_id}/taskInstances/{task_id}/{map_index}/parameters/json_conf': {
+        get: {
+            req: GetTaskJsonConfData;
+            res: {
+                /**
+                 * Successful Response
+                 */
+                200: TaskJsonConfResponse;
+                /**
+                 * Unauthorized
+                 */
+                401: HTTPExceptionResponse;
+                /**
+                 * Forbidden
+                 */
+                403: HTTPExceptionResponse;
+                /**
+                 * Not Found
+                 */
+                404: HTTPExceptionResponse;
+                /**
+                 * Validation Error
+                 */
+                422: HTTPValidationError;
+            };
+        };
+    };
+    '/api/v2/dags/{dag_id}/dagRuns/{dag_run_id}/taskInstances/{task_id}/{map_index}/parameters/operator_yaml': {
+        get: {
+            req: GetTaskOperatorYamlData;
+            res: {
+                /**
+                 * Successful Response
+                 */
+                200: TaskOperatorYamlResponse;
                 /**
                  * Unauthorized
                  */

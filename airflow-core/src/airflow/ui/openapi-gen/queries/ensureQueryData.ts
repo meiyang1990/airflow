@@ -894,7 +894,7 @@ export const ensureUseTaskInstanceServiceGetMappedTaskInstanceTriesData = (query
 }) => queryClient.ensureQueryData({ queryKey: Common.UseTaskInstanceServiceGetMappedTaskInstanceTriesKeyFn({ dagId, dagRunId, mapIndex, taskId }), queryFn: () => TaskInstanceService.getMappedTaskInstanceTries({ dagId, dagRunId, mapIndex, taskId }) });
 /**
 * Get Task Parameters
-* Read the selected attempt's stored parameters without consulting live configuration.
+* Read instance-bound parameters after validating the requested attempt for compatibility.
 * @param data The data for the request.
 * @param data.dagId
 * @param data.dagRunId
@@ -911,6 +911,40 @@ export const ensureUseTaskInstanceServiceGetTaskParametersData = (queryClient: Q
   taskId: string;
   tryNumber: number;
 }) => queryClient.ensureQueryData({ queryKey: Common.UseTaskInstanceServiceGetTaskParametersKeyFn({ dagId, dagRunId, mapIndex, taskId, tryNumber }), queryFn: () => TaskInstanceService.getTaskParameters({ dagId, dagRunId, mapIndex, taskId, tryNumber }) });
+/**
+* Get Task Json Conf
+* Read the submitted and effective json_conf bound to this task instance, independent of retries.
+* @param data The data for the request.
+* @param data.dagId
+* @param data.dagRunId
+* @param data.taskId
+* @param data.mapIndex
+* @returns TaskJsonConfResponse Successful Response
+* @throws ApiError
+*/
+export const ensureUseTaskInstanceServiceGetTaskJsonConfData = (queryClient: QueryClient, { dagId, dagRunId, mapIndex, taskId }: {
+  dagId: string;
+  dagRunId: string;
+  mapIndex: number;
+  taskId: string;
+}) => queryClient.ensureQueryData({ queryKey: Common.UseTaskInstanceServiceGetTaskJsonConfKeyFn({ dagId, dagRunId, mapIndex, taskId }), queryFn: () => TaskInstanceService.getTaskJsonConf({ dagId, dagRunId, mapIndex, taskId }) });
+/**
+* Get Task Operator Yaml
+* Read the operator YAML bound to this task instance, independent of retries.
+* @param data The data for the request.
+* @param data.dagId
+* @param data.dagRunId
+* @param data.taskId
+* @param data.mapIndex
+* @returns TaskOperatorYamlResponse Successful Response
+* @throws ApiError
+*/
+export const ensureUseTaskInstanceServiceGetTaskOperatorYamlData = (queryClient: QueryClient, { dagId, dagRunId, mapIndex, taskId }: {
+  dagId: string;
+  dagRunId: string;
+  mapIndex: number;
+  taskId: string;
+}) => queryClient.ensureQueryData({ queryKey: Common.UseTaskInstanceServiceGetTaskOperatorYamlKeyFn({ dagId, dagRunId, mapIndex, taskId }), queryFn: () => TaskInstanceService.getTaskOperatorYaml({ dagId, dagRunId, mapIndex, taskId }) });
 /**
 * Get Ray Dashboard Availability
 * Get Ray Dashboard availability for a task instance attempt.

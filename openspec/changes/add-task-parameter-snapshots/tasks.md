@@ -1,5 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
+**修订说明：** 1–8 为先前实施记录；2026-12-11 最新口径是运行后采集、任务实例绑定、重试共用，不在触发时保存。当前行为以第 9 节及修订后的设计/规范为准。
+
 ## 1. 运行配置采集契约
 
 - [x] 1.1 核对 `airflow_dags` 普通/可恢复提交路径及 Ray driver 的 YAML 加载、引用和覆盖位置，明确 submitted/effective JSON 和 source/effective YAML 的采集点。
@@ -42,7 +44,7 @@
 - [x] 6.3 添加前端测试：与 Ray Dashboard 平级、无 Ray 数据仍可访问、两类参数展示、切换尝试时迟到响应隔离，以及各组件状态。
 - [x] 6.4 通过 Breeze 运行 `airflow-core/tests/unit/api_fastapi/execution_api/versions/head/test_task_instances.py::TestRayDashboardIngestion`；保留并运行 `airflow_dags/tests/test_base_pipeline_dag.py` 中固定 token 无 JWT secret、Dashboard/Progress 持久化、凭证拒绝和当前尝试验证用例。明确报告环境阻塞。
 - [x] 6.5 通过 Breeze 运行其余相关后端/生产端测试，并按前端仓库流程运行相关 UI 测试；验证迁移在 SQLite/PostgreSQL/MySQL 的适用行为。每次编辑 Python 文件后立即运行 ruff format/check。
-- [ ] 6.6 完成一次真实试运行：核对实际消费 JSON/YAML，修改共享配置与算子包后确认旧快照保持一致，再验证新尝试单独采集。
+- [ ] 6.6 完成一次真实试运行：核对实际消费 JSON/YAML，修改共享配置与算子包后确认旧快照保持一致，再验证重试共用并补齐同一实例快照。
 - [x] 6.7 添加用户可见变更 newsfragment 和部署/回滚说明，执行相关静态检查与 OpenSpec 严格校验，记录结果。
 
 ## 7. 完整审查问题修复
@@ -58,3 +60,18 @@
 - [x] 8.1 移除专用协调 Actor 和相关调用/测试，恢复各业务 Actor 在执行前直接通过固定 token HTTP 上传；重建实例仍可独立上传。
 - [x] 8.2 按任务尝试及文件来源、路径和 scope 保留首次保存的 YAML；后续已存在文件直接成功，不比较内容、不重复脱敏或计算指纹、不更新时间和写库；保留首次写入事务保护、失败重试和状态结束处理。
 - [x] 8.3 覆盖接口重复成功、不比较内容、跳过处理和写库、首次回滚后接续、Actor 直接上传与重建、不同文件/尝试隔离；通过 Breeze 运行相关回归并更新记录。
+
+## 9. 实例级绑定与运行后采集修复
+
+- [x] 9.1 按用户澄清保留运行时采集，不修改触发流程或执行配置。
+- [x] 9.2 新增无 try_number 的实例表及保留旧表的增量迁移。
+- [x] 9.3 修改存储与 GET，重试共用实例记录，保留已保存参数并允许 pending/failed 补齐。
+- [x] 9.4 保留两个独立 GET 与直接中文 Tab，移除尝试选择器及缓存依赖。
+- [x] 9.5 验证迁移、模型、公共 API、Execution API 新旧版本和固定 token 回归。
+- [x] 9.6 完成生成产物、静态检查、前端回归及验证记录。
+
+## 10. 已保存组件字段的覆盖防护
+
+- [x] 10.1 保护未填写 submitted_present 的已知 submitted 值，以及两类组件的 effective；保留缺失字段的补齐能力和 YAML 文件快速去重。
+- [x] 10.2 历史迁移保留已知 submitted（含空值集合和 false/0），并验证原始尝试记录不变。
+- [x] 10.3 完成模型、迁移、HTTP 新旧版本和固定 token 回归及静态检查，更新验证记录。

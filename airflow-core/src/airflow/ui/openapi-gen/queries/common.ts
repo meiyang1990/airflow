@@ -482,6 +482,24 @@ export const UseTaskInstanceServiceGetTaskParametersKeyFn = ({ dagId, dagRunId, 
   taskId: string;
   tryNumber: number;
 }, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetTaskParametersKey, ...(queryKey ?? [{ dagId, dagRunId, mapIndex, taskId, tryNumber }])];
+export type TaskInstanceServiceGetTaskJsonConfDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getTaskJsonConf>>;
+export type TaskInstanceServiceGetTaskJsonConfQueryResult<TData = TaskInstanceServiceGetTaskJsonConfDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
+export const useTaskInstanceServiceGetTaskJsonConfKey = "TaskInstanceServiceGetTaskJsonConf";
+export const UseTaskInstanceServiceGetTaskJsonConfKeyFn = ({ dagId, dagRunId, mapIndex, taskId }: {
+  dagId: string;
+  dagRunId: string;
+  mapIndex: number;
+  taskId: string;
+}, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetTaskJsonConfKey, ...(queryKey ?? [{ dagId, dagRunId, mapIndex, taskId }])];
+export type TaskInstanceServiceGetTaskOperatorYamlDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getTaskOperatorYaml>>;
+export type TaskInstanceServiceGetTaskOperatorYamlQueryResult<TData = TaskInstanceServiceGetTaskOperatorYamlDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
+export const useTaskInstanceServiceGetTaskOperatorYamlKey = "TaskInstanceServiceGetTaskOperatorYaml";
+export const UseTaskInstanceServiceGetTaskOperatorYamlKeyFn = ({ dagId, dagRunId, mapIndex, taskId }: {
+  dagId: string;
+  dagRunId: string;
+  mapIndex: number;
+  taskId: string;
+}, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetTaskOperatorYamlKey, ...(queryKey ?? [{ dagId, dagRunId, mapIndex, taskId }])];
 export type TaskInstanceServiceGetRayDashboardAvailabilityDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getRayDashboardAvailability>>;
 export type TaskInstanceServiceGetRayDashboardAvailabilityQueryResult<TData = TaskInstanceServiceGetRayDashboardAvailabilityDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
 export const useTaskInstanceServiceGetRayDashboardAvailabilityKey = "TaskInstanceServiceGetRayDashboardAvailability";

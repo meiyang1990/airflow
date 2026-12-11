@@ -6457,8 +6457,8 @@ paths:
       tags:
       - Task Instance
       summary: Get Task Parameters
-      description: Read the selected attempt's stored parameters without consulting
-        live configuration.
+      description: Read instance-bound parameters after validating the requested attempt
+        for compatibility.
       operationId: get_task_parameters
       security:
       - OAuth2PasswordBearer: []
@@ -6502,6 +6502,140 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TaskParametersResponse'
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPExceptionResponse'
+          description: Unauthorized
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPExceptionResponse'
+          description: Forbidden
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPExceptionResponse'
+          description: Not Found
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v2/dags/{dag_id}/dagRuns/{dag_run_id}/taskInstances/{task_id}/{map_index}/parameters/json_conf:
+    get:
+      tags:
+      - Task Instance
+      summary: Get Task Json Conf
+      description: Read the submitted and effective json_conf bound to this task instance,
+        independent of retries.
+      operationId: get_task_json_conf
+      security:
+      - OAuth2PasswordBearer: []
+      - HTTPBearer: []
+      parameters:
+      - name: dag_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Dag Id
+      - name: dag_run_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Dag Run Id
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Task Id
+      - name: map_index
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Map Index
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskJsonConfResponse'
+        '401':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPExceptionResponse'
+          description: Unauthorized
+        '403':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPExceptionResponse'
+          description: Forbidden
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPExceptionResponse'
+          description: Not Found
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /api/v2/dags/{dag_id}/dagRuns/{dag_run_id}/taskInstances/{task_id}/{map_index}/parameters/operator_yaml:
+    get:
+      tags:
+      - Task Instance
+      summary: Get Task Operator Yaml
+      description: Read the operator YAML bound to this task instance, independent
+        of retries.
+      operationId: get_task_operator_yaml
+      security:
+      - OAuth2PasswordBearer: []
+      - HTTPBearer: []
+      parameters:
+      - name: dag_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Dag Id
+      - name: dag_run_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Dag Run Id
+      - name: task_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Task Id
+      - name: map_index
+        in: path
+        required: true
+        schema:
+          type: integer
+          title: Map Index
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskOperatorYamlResponse'
         '401':
           content:
             application/json:
@@ -14846,6 +14980,79 @@ components:
       - continuation_token
       title: TaskInstancesLogResponse
       description: Log serializer for responses.
+    TaskJsonConfResponse:
+      properties:
+        schema_version:
+          type: integer
+          const: 1
+          title: Schema Version
+          default: 1
+        dag_id:
+          type: string
+          title: Dag Id
+        run_id:
+          type: string
+          title: Run Id
+        task_id:
+          type: string
+          title: Task Id
+        map_index:
+          type: integer
+          title: Map Index
+        sanitized:
+          type: boolean
+          title: Sanitized
+          default: true
+        json_conf:
+          anyOf:
+          - $ref: '#/components/schemas/StoredParameterComponent'
+          - type: 'null'
+      additionalProperties: false
+      type: object
+      required:
+      - dag_id
+      - run_id
+      - task_id
+      - map_index
+      title: TaskJsonConfResponse
+      description: Submitted and effective json_conf bound to a task instance.
+    TaskOperatorYamlResponse:
+      properties:
+        schema_version:
+          type: integer
+          const: 1
+          title: Schema Version
+          default: 1
+        dag_id:
+          type: string
+          title: Dag Id
+        run_id:
+          type: string
+          title: Run Id
+        task_id:
+          type: string
+          title: Task Id
+        map_index:
+          type: integer
+          title: Map Index
+        sanitized:
+          type: boolean
+          title: Sanitized
+          default: true
+        operator_yaml:
+          anyOf:
+          - $ref: '#/components/schemas/StoredParameterComponent'
+          - type: 'null'
+      additionalProperties: false
+      type: object
+      required:
+      - dag_id
+      - run_id
+      - task_id
+      - map_index
+      title: TaskOperatorYamlResponse
+      description: Operator YAML files and effective configuration bound to a task
+        instance.
     TaskOutletAssetReference:
       properties:
         dag_id:
@@ -14890,13 +15097,13 @@ components:
         map_index:
           type: integer
           title: Map Index
-        try_number:
-          type: integer
-          title: Try Number
         sanitized:
           type: boolean
           title: Sanitized
           default: true
+        try_number:
+          type: integer
+          title: Try Number
         dag_json:
           anyOf:
           - $ref: '#/components/schemas/StoredParameterComponent'

@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""Immutable task-attempt configuration, independent of Ray metrics retention."""
+"""Immutable task-instance configuration, independent of Ray metrics retention."""
 
 from __future__ import annotations
 
@@ -101,8 +101,8 @@ def sanitize_parameters(value: Any, *, name: str = "", depth: int = 0) -> Any:
     return value
 
 
-class TaskParameterSnapshot(Base):
-    """One snapshot per attempt; clearing a task preserves previous attempts."""
+class TaskAttemptParameterSnapshot(Base):
+    """Legacy attempt snapshots retained to preserve pre-upgrade history."""
 
     __tablename__ = "task_parameter_snapshot"
 
@@ -131,6 +131,35 @@ class TaskParameterSnapshot(Base):
     )
 
 
+class TaskParameterSnapshot(Base):
+    """One snapshot bound to a task instance, shared by every execution attempt."""
+
+    __tablename__ = "task_instance_parameter_snapshot"
+
+    dag_id: Mapped[str] = mapped_column(StringID(), primary_key=True)
+    run_id: Mapped[str] = mapped_column(StringID(), primary_key=True)
+    task_id: Mapped[str] = mapped_column(StringID(), primary_key=True)
+    map_index: Mapped[int] = mapped_column(Integer, primary_key=True)
+    dag_json: Mapped[dict[str, Any] | None] = mapped_column(ExtendedJSON, nullable=True)
+    operator_yaml: Mapped[dict[str, Any] | None] = mapped_column(ExtendedJSON, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(UtcDateTime, default=timezone.utcnow, nullable=False)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            [dag_id, task_id, run_id, map_index],
+            [
+                "task_instance.dag_id",
+                "task_instance.task_id",
+                "task_instance.run_id",
+                "task_instance.map_index",
+            ],
+            name="task_instance_parameters_ti_fkey",
+            ondelete="CASCADE",
+            onupdate="CASCADE",
+        ),
+    )
+
+
 def parameter_fingerprint(component: dict) -> str:
     content = {key: value for key, value in component.items() if key not in {"collected_at", "fingerprint"}}
     return hashlib.sha256(
@@ -147,7 +176,6 @@ def store_task_parameters(
         run_id=task_instance.run_id,
         task_id=task_instance.task_id,
         map_index=task_instance.map_index,
-        try_number=payload.try_number,
     )
     snapshot = session.scalar(select(TaskParameterSnapshot).filter_by(**identity).with_for_update())
     changed = snapshot is None
@@ -157,25 +185,8 @@ def store_task_parameters(
     parameters = payload.parameter_snapshot
     if parameters is None:
         raise ValueError("Parameter snapshot is required")
-    source_try = parameters.source_try_number
-    if source_try is not None:
-        if source_try >= payload.try_number:
-            raise ParameterSnapshotConflict("Recovery source must be an earlier attempt")
-        previous_identity = {**identity, "try_number": source_try}
-        previous = session.scalar(select(TaskParameterSnapshot).filter_by(**previous_identity))
-        if previous is not None and previous.operator_yaml is not None and snapshot.operator_yaml is None:
-            snapshot.operator_yaml = {
-                **previous.operator_yaml,
-                "source": f"{previous.operator_yaml['source']} (recovered from attempt {source_try})",
-            }
-            if snapshot.operator_yaml["status"] == "pending":
-                snapshot.operator_yaml = {
-                    **snapshot.operator_yaml,
-                    "status": "failed",
-                    "error": "Original execution snapshot is incomplete",
-                }
-            snapshot.operator_yaml["fingerprint"] = parameter_fingerprint(snapshot.operator_yaml)
-            changed = True
+    if parameters.source_try_number is not None and parameters.source_try_number >= payload.try_number:
+        raise ParameterSnapshotConflict("Recovery source must be an earlier attempt")
     for key in ("dag_json", "operator_yaml"):
         component = getattr(parameters, key)
         if component is None:
@@ -186,6 +197,10 @@ def store_task_parameters(
             if (
                 component.status == "pending"
                 and component.files
+                and not any(
+                    previous.get(field) is None and getattr(component, field) is not None
+                    for field in ("submitted", "submitted_present", "effective")
+                )
                 and all((f.source, f.path, f.scope) in previous_files for f in component.files)
             ):
                 continue
@@ -199,6 +214,28 @@ def store_task_parameters(
                 }
             )
         safe = sanitize_parameters(component.model_dump(mode="json"))
+        if previous is not None:
+            submitted = previous.get("submitted")
+            submitted_present = previous.get("submitted_present")
+            if submitted_present is not None or submitted is not None:
+                known_presence = submitted_present if submitted_present is not None else True
+                if (
+                    safe["submitted_present"] is not None and safe["submitted_present"] != known_presence
+                ) or (
+                    (safe["submitted"] is not None or safe["submitted_present"] is not None)
+                    and safe["submitted"] != submitted
+                ):
+                    raise ParameterSnapshotConflict("Submitted parameter content differs")
+                safe["submitted"] = submitted
+                safe["submitted_present"] = (
+                    submitted_present
+                    if previous["status"] in {"captured", "not_applicable"}
+                    else known_presence
+                )
+            if previous.get("effective") is not None:
+                if safe["effective"] is not None and safe["effective"] != previous["effective"]:
+                    raise ParameterSnapshotConflict("Effective parameter content differs")
+                safe["effective"] = previous["effective"]
         for file in safe.get("files", []):
             file["fingerprint"] = parameter_fingerprint(file)
         if previous is not None and key == "operator_yaml":

@@ -208,9 +208,7 @@ class TestRayDashboardIngestion:
         for _ in range(2):
             response = client.post(url, json=body)
             assert response.status_code == 201, response.json()
-        snapshot = session.scalar(
-            select(TaskParameterSnapshot).filter_by(**identity, try_number=ti.try_number)
-        )
+        snapshot = session.scalar(select(TaskParameterSnapshot).filter_by(**identity))
         assert snapshot.dag_json["submitted"]["password"] == "***"
         assert snapshot.dag_json["effective"] == {"count": 2}
         assert get_ray_dashboard_task_instance(**identity, try_number=ti.try_number, session=session) is None
@@ -290,6 +288,141 @@ class TestRayDashboardIngestion:
             "count": 2
         }
 
+    @pytest.mark.usefixtures("_use_real_jwt_bearer")
+    @pytest.mark.parametrize("api_version", ["2026-12-10", "2026-12-11"])
+    @pytest.mark.parametrize("initial_status", ["pending", "failed"])
+    def test_parameter_snapshot_retries_complete_one_instance_record(
+        self, client, session, create_task_instance, api_version, initial_status
+    ):
+        with conf_vars(
+            {
+                ("api_auth", "ray_dashboard_ingestion_token"): "fixed-test-token",
+                ("api_auth", "jwt_secret"): "",
+                ("api_auth", "jwt_private_key_path"): "",
+            }
+        ):
+            ti = create_task_instance(task_id="instance_capture_retry", state=State.RUNNING)
+            ti.try_number = 1
+            session.commit()
+            identity = {
+                "dag_id": ti.dag_id,
+                "run_id": ti.run_id,
+                "task_id": ti.task_id,
+                "map_index": ti.map_index,
+            }
+            file = {
+                "source": "package",
+                "path": "first.yaml",
+                "source_yaml": "count: 1",
+                "effective": {"count": 1},
+            }
+            component = {
+                "status": initial_status,
+                "collected_at": "2026-12-10T00:00:00Z",
+                "source": "runtime",
+                "files": [file],
+            }
+            url = f"/execution/task-instances/{ti.id}/ray-dashboard/ingest"
+            body = {"try_number": 1, "parameter_snapshot": {**identity, "operator_yaml": component}}
+            headers = {"Airflow-API-Version": api_version, "Authorization": "Bearer fixed-test-token"}
+            first = client.post(url, json=body, headers=headers)
+            assert first.status_code == 201, first.json()
+            ti.try_number = 2
+            session.commit()
+            body["try_number"] = 2
+            body["parameter_snapshot"]["operator_yaml"] = {
+                **component,
+                "status": "captured",
+                "files": [
+                    {**file, "source_yaml": "count: 99", "effective": {"count": 99}},
+                    {**file, "path": "second.yaml", "source_yaml": "count: 2", "effective": {"count": 2}},
+                ],
+            }
+            completed = client.post(url, json=body, headers=headers)
+            assert completed.status_code == 201, completed.json()
+            session.expire_all()
+            records = session.scalars(select(TaskParameterSnapshot).filter_by(**identity)).all()
+            assert len(records) == 1
+            assert records[0].operator_yaml["status"] == "captured"
+            assert [file["effective"]["count"] for file in records[0].operator_yaml["files"]] == [1, 2]
+            body["try_number"] = 1
+            assert client.post(url, json=body, headers=headers).status_code == 403
+
+    @pytest.mark.usefixtures("_use_real_jwt_bearer")
+    @pytest.mark.parametrize("api_version", ["2026-12-10", "2026-12-11"])
+    @pytest.mark.parametrize(
+        ("component_key", "field"), [("dag_json", "submitted"), ("operator_yaml", "effective")]
+    )
+    def test_retry_cannot_overwrite_saved_component_values(
+        self, client, session, create_task_instance, api_version, component_key, field
+    ):
+        with conf_vars(
+            {
+                ("api_auth", "ray_dashboard_ingestion_token"): "fixed-test-token",
+                ("api_auth", "jwt_secret"): "",
+                ("api_auth", "jwt_private_key_path"): "",
+            }
+        ):
+            ti = create_task_instance(task_id="component_field_protection", state=State.RUNNING)
+            ti.try_number = 1
+            session.commit()
+            identity = {
+                "dag_id": ti.dag_id,
+                "run_id": ti.run_id,
+                "task_id": ti.task_id,
+                "map_index": ti.map_index,
+            }
+            component = {
+                "status": "failed",
+                "source": "runtime",
+                "collected_at": "2026-12-11T00:00:00Z",
+                field: {"count": 1},
+            }
+            headers = {"Airflow-API-Version": api_version, "Authorization": "Bearer fixed-test-token"}
+            url = f"/execution/task-instances/{ti.id}/ray-dashboard/ingest"
+            body = {"try_number": 1, "parameter_snapshot": {**identity, component_key: component}}
+            first = client.post(url, json=body, headers=headers)
+            assert first.status_code == 201, first.json()
+            ti.try_number = 2
+            session.commit()
+            body["try_number"] = 2
+            body["parameter_snapshot"][component_key] = {
+                **component,
+                "status": "captured",
+                field: {"count": 99},
+            }
+            rejected = client.post(url, json=body, headers=headers)
+            assert rejected.status_code == 409, rejected.json()
+            session.expire_all()
+            snapshot = session.scalar(select(TaskParameterSnapshot).filter_by(**identity))
+            assert getattr(snapshot, component_key)[field] == {"count": 1}
+            assert getattr(snapshot, component_key)["status"] == "failed"
+            completion = {"status": "captured", "source": "runtime", "collected_at": "2026-12-11T00:00:00Z"}
+            if component_key == "dag_json":
+                completion["effective"] = {"count": 4}
+            else:
+                completion["files"] = [
+                    {
+                        "path": "new.yaml",
+                        "source": "package",
+                        "source_yaml": "count: 2",
+                        "effective": {"count": 2},
+                    }
+                ]
+            body["parameter_snapshot"][component_key] = completion
+            completed = client.post(url, json=body, headers=headers)
+            assert completed.status_code == 201, completed.json()
+            session.expire_all()
+            snapshot = session.scalar(select(TaskParameterSnapshot).filter_by(**identity))
+            saved = getattr(snapshot, component_key)
+            assert saved[field] == {"count": 1}
+            assert saved["status"] == "captured"
+            if component_key == "dag_json":
+                assert saved["effective"] == {"count": 4}
+            else:
+                assert saved["files"][0]["effective"] == {"count": 2}
+            assert len(session.scalars(select(TaskParameterSnapshot).filter_by(**identity)).all()) == 1
+
     def test_previous_ingestion_version_accepts_legacy_payload(
         self, client, exec_app, session, create_task_instance
     ):
@@ -354,7 +487,6 @@ class TestRayDashboardIngestion:
                 run_id=ti.run_id,
                 task_id=ti.task_id,
                 map_index=ti.map_index,
-                try_number=ti.try_number,
             )
         )
         assert len(stored.operator_yaml["files"]) == 1

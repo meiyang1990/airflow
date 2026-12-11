@@ -7320,6 +7320,100 @@ export const $TaskInstancesLogResponse = {
     description: 'Log serializer for responses.'
 } as const;
 
+export const $TaskJsonConfResponse = {
+    properties: {
+        schema_version: {
+            type: 'integer',
+            const: 1,
+            title: 'Schema Version',
+            default: 1
+        },
+        dag_id: {
+            type: 'string',
+            title: 'Dag Id'
+        },
+        run_id: {
+            type: 'string',
+            title: 'Run Id'
+        },
+        task_id: {
+            type: 'string',
+            title: 'Task Id'
+        },
+        map_index: {
+            type: 'integer',
+            title: 'Map Index'
+        },
+        sanitized: {
+            type: 'boolean',
+            title: 'Sanitized',
+            default: true
+        },
+        json_conf: {
+            anyOf: [
+                {
+                    '$ref': '#/components/schemas/StoredParameterComponent'
+                },
+                {
+                    type: 'null'
+                }
+            ]
+        }
+    },
+    additionalProperties: false,
+    type: 'object',
+    required: ['dag_id', 'run_id', 'task_id', 'map_index'],
+    title: 'TaskJsonConfResponse',
+    description: 'Submitted and effective json_conf bound to a task instance.'
+} as const;
+
+export const $TaskOperatorYamlResponse = {
+    properties: {
+        schema_version: {
+            type: 'integer',
+            const: 1,
+            title: 'Schema Version',
+            default: 1
+        },
+        dag_id: {
+            type: 'string',
+            title: 'Dag Id'
+        },
+        run_id: {
+            type: 'string',
+            title: 'Run Id'
+        },
+        task_id: {
+            type: 'string',
+            title: 'Task Id'
+        },
+        map_index: {
+            type: 'integer',
+            title: 'Map Index'
+        },
+        sanitized: {
+            type: 'boolean',
+            title: 'Sanitized',
+            default: true
+        },
+        operator_yaml: {
+            anyOf: [
+                {
+                    '$ref': '#/components/schemas/StoredParameterComponent'
+                },
+                {
+                    type: 'null'
+                }
+            ]
+        }
+    },
+    additionalProperties: false,
+    type: 'object',
+    required: ['dag_id', 'run_id', 'task_id', 'map_index'],
+    title: 'TaskOperatorYamlResponse',
+    description: 'Operator YAML files and effective configuration bound to a task instance.'
+} as const;
+
 export const $TaskOutletAssetReference = {
     properties: {
         dag_id: {
@@ -7372,14 +7466,14 @@ export const $TaskParametersResponse = {
             type: 'integer',
             title: 'Map Index'
         },
-        try_number: {
-            type: 'integer',
-            title: 'Try Number'
-        },
         sanitized: {
             type: 'boolean',
             title: 'Sanitized',
             default: true
+        },
+        try_number: {
+            type: 'integer',
+            title: 'Try Number'
         },
         dag_json: {
             anyOf: [

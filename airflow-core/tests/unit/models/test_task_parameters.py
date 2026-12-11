@@ -87,7 +87,7 @@ def test_payload_limits(kind):
 
 @pytest.mark.db_test
 @pytest.mark.parametrize("map_index", [-1, 0, 1])
-def test_progressive_snapshot_attempt_isolation_and_cleanup(session, create_task_instance, map_index):
+def test_progressive_snapshot_is_shared_across_retries_and_cleanup(session, create_task_instance, map_index):
     clear_db_runs()
     try:
         ti = create_task_instance(task_id="parameter_history", state=State.RUNNING, map_index=map_index)
@@ -118,11 +118,8 @@ def test_progressive_snapshot_attempt_isolation_and_cleanup(session, create_task
         ti.try_number = 2
         write(2, {**component, "files": [{**file, "effective": {"count": 6}}]})
         session.commit()
-        assert len(session.scalars(select(TaskParameterSnapshot).filter_by(**identity)).all()) == 2
-        assert (
-            session.scalar(select(TaskParameterSnapshot).filter_by(**identity, try_number=1)).operator_yaml
-            == original
-        )
+        assert len(session.scalars(select(TaskParameterSnapshot).filter_by(**identity)).all()) == 1
+        assert session.scalar(select(TaskParameterSnapshot).filter_by(**identity)).operator_yaml == original
         session.execute(delete(TaskInstance).where(TaskInstance.id == ti.id))
         session.commit()
         assert session.scalar(select(TaskParameterSnapshot).filter_by(**identity)) is None
@@ -131,7 +128,7 @@ def test_progressive_snapshot_attempt_isolation_and_cleanup(session, create_task
 
 
 @pytest.mark.db_test
-def test_recovered_execution_copies_only_same_task_previous_yaml(session, create_task_instance):
+def test_recovered_execution_reuses_instance_yaml(session, create_task_instance):
     clear_db_runs()
     try:
         ti = create_task_instance(task_id="recovered_parameters", state=State.RUNNING)
@@ -157,11 +154,9 @@ def test_recovered_execution_copies_only_same_task_previous_yaml(session, create
             {"try_number": 2, "parameter_snapshot": {**identity, "source_try_number": 1}}
         )
         recovered = store_task_parameters(task_instance=ti, payload=payload, session=session)
-        assert recovered.operator_yaml["source"] == "original_package (recovered from attempt 1)"
+        assert recovered.operator_yaml["source"] == "original_package"
         assert (
-            session.scalar(select(TaskParameterSnapshot).filter_by(**identity, try_number=1)).operator_yaml[
-                "source"
-            ]
+            session.scalar(select(TaskParameterSnapshot).filter_by(**identity)).operator_yaml["source"]
             == "original_package"
         )
         payload.parameter_snapshot.source_try_number = 2
@@ -333,3 +328,275 @@ def test_rolled_back_first_upload_does_not_prevent_later_actor_write(session, cr
     finally:
         session.rollback()
         clear_db_runs()
+
+
+@pytest.mark.db_test
+@pytest.mark.parametrize("initial_status", ["pending", "failed"])
+def test_retry_completes_instance_yaml_without_overwriting_saved_files(
+    session, create_task_instance, initial_status
+):
+    ti = create_task_instance(task_id="complete_instance_yaml", state=State.RUNNING)
+    ti.try_number = 1
+    identity = dict(dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id, map_index=ti.map_index)
+    original_file = {
+        "path": "first.yaml",
+        "source": "package",
+        "source_yaml": "count: 1",
+        "effective": {"count": 1},
+    }
+
+    def write(component):
+        payload = RayDashboardIngestionPayload.model_validate(
+            {"try_number": ti.try_number, "parameter_snapshot": {**identity, "operator_yaml": component}}
+        )
+        return store_task_parameters(task_instance=ti, payload=payload, session=session)
+
+    metadata = {"source": "runtime", "collected_at": "2026-12-10T00:00:00Z"}
+    first = write({**metadata, "status": initial_status, "files": [original_file], "error": "interrupted"})
+    original_fingerprint = first.operator_yaml["files"][0]["fingerprint"]
+    ti.try_number = 2
+    completed = write(
+        {
+            **metadata,
+            "status": "captured",
+            "files": [
+                {**original_file, "source_yaml": "count: 99", "effective": {"count": 99}},
+                {
+                    "path": "second.yaml",
+                    "source": "package",
+                    "source_yaml": "count: 2",
+                    "effective": {"count": 2},
+                },
+            ],
+        }
+    )
+    assert completed is first
+    assert completed.operator_yaml["status"] == "captured"
+    assert completed.operator_yaml["error"] is None
+    assert [file["effective"]["count"] for file in completed.operator_yaml["files"]] == [1, 2]
+    assert completed.operator_yaml["files"][0]["fingerprint"] == original_fingerprint
+    assert len(session.scalars(select(TaskParameterSnapshot).filter_by(**identity)).all()) == 1
+
+
+@pytest.mark.db_test
+def test_retry_cannot_replace_runtime_json_or_captured_effective_configuration(session, create_task_instance):
+    ti = create_task_instance(task_id="reject_retry_changes", state=State.RUNNING)
+    ti.try_number = 1
+    identity = dict(dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id, map_index=ti.map_index)
+    component = {
+        "status": "captured",
+        "source": "submission",
+        "collected_at": "2026-12-10T00:00:00Z",
+        "submitted_present": True,
+        "submitted": {"count": 2},
+        "effective": {"count": 4},
+    }
+
+    def write(value):
+        payload = RayDashboardIngestionPayload.model_validate(
+            {"try_number": ti.try_number, "parameter_snapshot": {**identity, "dag_json": value}}
+        )
+        return store_task_parameters(task_instance=ti, payload=payload, session=session)
+
+    saved = write(component)
+    original = saved.dag_json.copy()
+    ti.try_number = 2
+    with pytest.raises(ParameterSnapshotConflict, match="parameter content differs"):
+        write({**component, "submitted": {"count": 99}})
+    with pytest.raises(ParameterSnapshotConflict, match="Effective parameter content differs"):
+        write({**component, "effective": {"count": 99}})
+    assert saved.dag_json == original
+
+
+@pytest.mark.db_test
+@pytest.mark.parametrize("initial_status", ["pending", "failed"])
+def test_retry_completes_json_without_changing_already_saved_input(
+    session, create_task_instance, initial_status
+):
+    ti = create_task_instance(task_id="complete_instance_json", state=State.RUNNING)
+    ti.try_number = 1
+    identity = dict(dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id, map_index=ti.map_index)
+
+    def write(component):
+        payload = RayDashboardIngestionPayload.model_validate(
+            {"try_number": ti.try_number, "parameter_snapshot": {**identity, "dag_json": component}}
+        )
+        return store_task_parameters(task_instance=ti, payload=payload, session=session)
+
+    component = {
+        "status": initial_status,
+        "source": "submission",
+        "collected_at": "2026-12-10T00:00:00Z",
+        "submitted_present": True,
+        "submitted": {"count": 2},
+        "effective": None,
+        "error": "interrupted",
+    }
+    first = write(component)
+    ti.try_number = 2
+    with pytest.raises(ParameterSnapshotConflict, match="Submitted parameter"):
+        write({**component, "submitted": {"count": 99}, "status": "captured", "effective": {"count": 4}})
+    completed = write({**component, "status": "captured", "effective": {"count": 4}, "error": None})
+    assert completed is first
+    assert completed.dag_json["status"] == "captured"
+    assert completed.dag_json["submitted"] == {"count": 2}
+    assert completed.dag_json["effective"] == {"count": 4}
+    assert completed.dag_json["error"] is None
+
+
+@pytest.mark.db_test
+def test_instance_snapshot_is_created_by_runtime_upload_not_by_trigger(session, create_task_instance):
+    ti = create_task_instance(task_id="runtime_capture_only", state=State.RUNNING)
+    identity = dict(dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id, map_index=ti.map_index)
+    assert session.scalar(select(TaskParameterSnapshot).filter_by(**identity)) is None
+    payload = RayDashboardIngestionPayload.model_validate(
+        {
+            "try_number": ti.try_number,
+            "parameter_snapshot": {
+                **identity,
+                "dag_json": {
+                    "status": "captured",
+                    "source": "submission",
+                    "collected_at": "2026-12-10T00:00:00Z",
+                    "submitted_present": True,
+                    "submitted": {"count": 2},
+                    "effective": {"count": 4},
+                },
+            },
+        }
+    )
+    saved = store_task_parameters(task_instance=ti, payload=payload, session=session)
+    assert saved.dag_json["effective"] == {"count": 4}
+    ti.dag_run.conf = {"json_conf": {"count": 99}}
+    ti.try_number += 1
+    session.flush()
+    session.expire(saved)
+    assert saved.dag_json["submitted"] == {"count": 2}
+    assert "try_number" not in TaskParameterSnapshot.__table__.columns
+
+
+@pytest.mark.db_test
+@pytest.mark.parametrize("initial_status", ["pending", "failed", "captured"])
+@pytest.mark.parametrize("submitted", [{"count": 1}, {}, [], False, 0, ""])
+def test_saved_submitted_without_presence_flag_cannot_be_replaced(
+    session, create_task_instance, initial_status, submitted
+):
+    ti = create_task_instance(task_id="omitted_presence", state=State.RUNNING)
+    ti.try_number = 1
+    identity = dict(dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id, map_index=ti.map_index)
+    component = {
+        "status": initial_status,
+        "source": "runtime",
+        "collected_at": "2026-12-11T00:00:00Z",
+        "submitted": submitted,
+        "effective": {"count": 2} if initial_status == "captured" else None,
+    }
+
+    def write(value):
+        payload = RayDashboardIngestionPayload.model_validate(
+            {"try_number": ti.try_number, "parameter_snapshot": {**identity, "dag_json": value}}
+        )
+        return store_task_parameters(task_instance=ti, payload=payload, session=session)
+
+    saved = write(component)
+    session.commit()
+    session.expire(saved)
+    original_fingerprint = saved.dag_json["fingerprint"]
+    ti.try_number = 2
+    for replacement in (
+        {"submitted": {"count": 99}},
+        {"submitted_present": True, "submitted": {"count": 99}},
+        {"submitted_present": False, "submitted": submitted},
+    ):
+        with pytest.raises(ParameterSnapshotConflict, match="Submitted parameter"):
+            write({**component, **replacement, "status": "captured", "effective": {"count": 2}})
+        assert saved.dag_json["submitted"] == submitted
+        assert saved.dag_json["fingerprint"] == original_fingerprint
+    completed = write(
+        {**component, "status": "captured", "effective": {"count": 2}, "submitted_present": True}
+    )
+    session.flush()
+    session.expire(completed)
+    assert completed.dag_json["status"] == "captured"
+    assert completed.dag_json["submitted"] == submitted
+    assert type(completed.dag_json["submitted"]) is type(submitted)
+    assert completed.dag_json["effective"] == {"count": 2}
+
+
+@pytest.mark.db_test
+@pytest.mark.parametrize("initial_status", ["pending", "failed"])
+@pytest.mark.parametrize("effective", [{"count": 1}, {}])
+def test_yaml_component_effective_cannot_be_replaced_during_completion(
+    session, create_task_instance, initial_status, effective
+):
+    ti = create_task_instance(task_id="yaml_component_effective", state=State.RUNNING)
+    ti.try_number = 1
+    identity = dict(dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id, map_index=ti.map_index)
+    file = {"path": "first.yaml", "source": "package", "source_yaml": "count: 1", "effective": {"count": 1}}
+    component = {
+        "status": initial_status,
+        "source": "runtime",
+        "collected_at": "2026-12-11T00:00:00Z",
+        "effective": effective,
+        "files": [file],
+    }
+
+    def write(value):
+        payload = RayDashboardIngestionPayload.model_validate(
+            {"try_number": ti.try_number, "parameter_snapshot": {**identity, "operator_yaml": value}}
+        )
+        return store_task_parameters(task_instance=ti, payload=payload, session=session)
+
+    saved = write(component)
+    session.commit()
+    ti.try_number = 2
+    with pytest.raises(ParameterSnapshotConflict, match="Effective parameter"):
+        write({**component, "status": "captured", "effective": {"count": 99}})
+    session.expire(saved)
+    assert saved.operator_yaml["effective"] == effective
+    completed = write(
+        {
+            **component,
+            "status": "captured",
+            "effective": None,
+            "files": [
+                {**file, "effective": {"count": 99}},
+                {**file, "path": "second.yaml", "source_yaml": "count: 2", "effective": {"count": 2}},
+            ],
+        }
+    )
+    session.flush()
+    session.expire(completed)
+    assert completed.operator_yaml["status"] == "captured"
+    assert completed.operator_yaml["effective"] == effective
+    assert [entry["effective"]["count"] for entry in completed.operator_yaml["files"]] == [1, 2]
+
+
+@pytest.mark.db_test
+@pytest.mark.parametrize("initial_status", ["pending", "failed"])
+def test_duplicate_yaml_files_can_fill_missing_component_effective(
+    session, create_task_instance, initial_status
+):
+    ti = create_task_instance(task_id="yaml_fill_effective", state=State.RUNNING)
+    identity = dict(dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id, map_index=ti.map_index)
+    component = {
+        "status": initial_status,
+        "source": "runtime",
+        "collected_at": "2026-12-11T00:00:00Z",
+        "files": [
+            {"path": "first.yaml", "source": "package", "source_yaml": "count: 1", "effective": {"count": 1}}
+        ],
+    }
+
+    def write(value):
+        payload = RayDashboardIngestionPayload.model_validate(
+            {"try_number": ti.try_number, "parameter_snapshot": {**identity, "operator_yaml": value}}
+        )
+        return store_task_parameters(task_instance=ti, payload=payload, session=session)
+
+    saved = write(component)
+    ti.try_number += 1
+    completed = write({**component, "status": "pending", "effective": {"count": 2}})
+    assert completed is saved
+    assert completed.operator_yaml["effective"] == {"count": 2}
+    assert completed.operator_yaml["files"][0]["effective"] == {"count": 1}

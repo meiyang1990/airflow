@@ -894,7 +894,7 @@ export const useTaskInstanceServiceGetMappedTaskInstanceTriesSuspense = <TData =
 }, queryKey?: TQueryKey, options?: Omit<UseQueryOptions<TData, TError>, "queryKey" | "queryFn">) => useSuspenseQuery<TData, TError>({ queryKey: Common.UseTaskInstanceServiceGetMappedTaskInstanceTriesKeyFn({ dagId, dagRunId, mapIndex, taskId }, queryKey), queryFn: () => TaskInstanceService.getMappedTaskInstanceTries({ dagId, dagRunId, mapIndex, taskId }) as TData, ...options });
 /**
 * Get Task Parameters
-* Read the selected attempt's stored parameters without consulting live configuration.
+* Read instance-bound parameters after validating the requested attempt for compatibility.
 * @param data The data for the request.
 * @param data.dagId
 * @param data.dagRunId
@@ -911,6 +911,40 @@ export const useTaskInstanceServiceGetTaskParametersSuspense = <TData = Common.T
   taskId: string;
   tryNumber: number;
 }, queryKey?: TQueryKey, options?: Omit<UseQueryOptions<TData, TError>, "queryKey" | "queryFn">) => useSuspenseQuery<TData, TError>({ queryKey: Common.UseTaskInstanceServiceGetTaskParametersKeyFn({ dagId, dagRunId, mapIndex, taskId, tryNumber }, queryKey), queryFn: () => TaskInstanceService.getTaskParameters({ dagId, dagRunId, mapIndex, taskId, tryNumber }) as TData, ...options });
+/**
+* Get Task Json Conf
+* Read the submitted and effective json_conf bound to this task instance, independent of retries.
+* @param data The data for the request.
+* @param data.dagId
+* @param data.dagRunId
+* @param data.taskId
+* @param data.mapIndex
+* @returns TaskJsonConfResponse Successful Response
+* @throws ApiError
+*/
+export const useTaskInstanceServiceGetTaskJsonConfSuspense = <TData = Common.TaskInstanceServiceGetTaskJsonConfDefaultResponse, TError = unknown, TQueryKey extends Array<unknown> = unknown[]>({ dagId, dagRunId, mapIndex, taskId }: {
+  dagId: string;
+  dagRunId: string;
+  mapIndex: number;
+  taskId: string;
+}, queryKey?: TQueryKey, options?: Omit<UseQueryOptions<TData, TError>, "queryKey" | "queryFn">) => useSuspenseQuery<TData, TError>({ queryKey: Common.UseTaskInstanceServiceGetTaskJsonConfKeyFn({ dagId, dagRunId, mapIndex, taskId }, queryKey), queryFn: () => TaskInstanceService.getTaskJsonConf({ dagId, dagRunId, mapIndex, taskId }) as TData, ...options });
+/**
+* Get Task Operator Yaml
+* Read the operator YAML bound to this task instance, independent of retries.
+* @param data The data for the request.
+* @param data.dagId
+* @param data.dagRunId
+* @param data.taskId
+* @param data.mapIndex
+* @returns TaskOperatorYamlResponse Successful Response
+* @throws ApiError
+*/
+export const useTaskInstanceServiceGetTaskOperatorYamlSuspense = <TData = Common.TaskInstanceServiceGetTaskOperatorYamlDefaultResponse, TError = unknown, TQueryKey extends Array<unknown> = unknown[]>({ dagId, dagRunId, mapIndex, taskId }: {
+  dagId: string;
+  dagRunId: string;
+  mapIndex: number;
+  taskId: string;
+}, queryKey?: TQueryKey, options?: Omit<UseQueryOptions<TData, TError>, "queryKey" | "queryFn">) => useSuspenseQuery<TData, TError>({ queryKey: Common.UseTaskInstanceServiceGetTaskOperatorYamlKeyFn({ dagId, dagRunId, mapIndex, taskId }, queryKey), queryFn: () => TaskInstanceService.getTaskOperatorYaml({ dagId, dagRunId, mapIndex, taskId }) as TData, ...options });
 /**
 * Get Ray Dashboard Availability
 * Get Ray Dashboard availability for a task instance attempt.

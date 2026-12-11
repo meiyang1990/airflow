@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""Bounded task-attempt parameter snapshots shared by ingestion and reads."""
+"""Bounded task-instance parameter snapshots shared by ingestion and reads."""
 
 from __future__ import annotations
 
@@ -107,15 +107,32 @@ class StoredParameterComponent(ParameterComponent):
     fingerprint: str
 
 
-class TaskParametersResponse(StrictBaseModel):
-    """Stored, sanitized configuration for one task attempt."""
+class TaskParameterSnapshotResponse(StrictBaseModel):
+    """Identity and metadata of a stored, sanitized task-instance snapshot."""
 
     schema_version: Literal[1] = 1
     dag_id: str
     run_id: str
     task_id: str
     map_index: int
-    try_number: int
     sanitized: bool = True
+
+
+class TaskParametersResponse(TaskParameterSnapshotResponse):
+    """Stored, sanitized configuration for one task attempt."""
+
+    try_number: int
     dag_json: StoredParameterComponent | None = None
+    operator_yaml: StoredParameterComponent | None = None
+
+
+class TaskJsonConfResponse(TaskParameterSnapshotResponse):
+    """Submitted and effective json_conf bound to a task instance."""
+
+    json_conf: StoredParameterComponent | None = None
+
+
+class TaskOperatorYamlResponse(TaskParameterSnapshotResponse):
+    """Operator YAML files and effective configuration bound to a task instance."""
+
     operator_yaml: StoredParameterComponent | None = None

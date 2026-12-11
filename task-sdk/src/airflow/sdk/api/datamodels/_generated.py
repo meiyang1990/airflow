@@ -27,7 +27,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, RootModel
 
-API_VERSION: Final[str] = "2026-12-10"
+API_VERSION: Final[str] = "2026-12-11"
 
 
 class AssetAliasReferenceAssetEventDagRun(BaseModel):

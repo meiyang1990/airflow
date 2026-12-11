@@ -21,15 +21,13 @@
 import { Box, Flex, Heading, Spinner, Text, VStack } from "@chakra-ui/react";
 import { useQuery } from "@tanstack/react-query";
 import axios from "axios";
-import { useParams, useSearchParams } from "react-router-dom";
+import { useParams } from "react-router-dom";
 import { stringify } from "yaml";
 
 import { useTaskInstanceServiceGetMappedTaskInstance } from "openapi/queries";
 import { OpenAPI } from "openapi/requests/core/OpenAPI";
-import type { TaskParametersResponse as Snapshot } from "openapi/requests/types.gen";
-import { TaskTrySelect } from "src/components/TaskTrySelect";
+import type { TaskJsonConfResponse, TaskOperatorYamlResponse } from "openapi/requests/types.gen";
 import { ClipboardIconButton, ClipboardRoot } from "src/components/ui";
-import { SearchParamsKeys } from "src/constants/searchParams";
 import { useColorMode } from "src/context/colorMode";
 import { isStatePending, useAutoRefresh } from "src/utils";
 import { oneDark, oneLight, SyntaxHighlighter } from "src/utils/syntaxHighlighter";
@@ -101,7 +99,6 @@ const ConfigurationText = ({
 
 export const TaskParameters = () => {
   const { dagId = "", mapIndex = "-1", runId = "", taskId = "" } = useParams();
-  const [searchParams, setSearchParams] = useSearchParams();
   const parsedMapIndex = Number(mapIndex);
   const refetchInterval = useAutoRefresh({ dagId });
   const { data: taskInstance } = useTaskInstanceServiceGetMappedTaskInstance(
@@ -109,122 +106,105 @@ export const TaskParameters = () => {
     undefined,
     { enabled: Number.isInteger(parsedMapIndex) },
   );
-  const selected = searchParams.get(SearchParamsKeys.TRY_NUMBER);
-  const tryNumber = selected === null ? taskInstance?.try_number : Number(selected);
-  const validAttempt = tryNumber !== undefined && Number.isInteger(tryNumber) && tryNumber > 0;
   const query = useQuery({
-    enabled: validAttempt && Number.isInteger(parsedMapIndex),
+    enabled: Number.isInteger(parsedMapIndex),
     queryFn: async () => {
-      const response = await axios.get<Snapshot>(
-        `${OpenAPI.BASE}/api/v2/dags/${encodeURIComponent(dagId)}/dagRuns/${encodeURIComponent(runId)}/taskInstances/${encodeURIComponent(taskId)}/${parsedMapIndex}/parameters`,
-        { params: { try_number: tryNumber } },
-      );
-      const result = response.data;
+      const base = `${OpenAPI.BASE}/api/v2/dags/${encodeURIComponent(dagId)}/dagRuns/${encodeURIComponent(runId)}/taskInstances/${encodeURIComponent(taskId)}/${parsedMapIndex}/parameters`;
+      const [jsonConf, operatorYaml] = await Promise.all([
+        axios.get<TaskJsonConfResponse>(`${base}/json_conf`),
+        axios.get<TaskOperatorYamlResponse>(`${base}/operator_yaml`),
+      ]);
 
-      if (
-        result.dag_id !== dagId ||
-        result.run_id !== runId ||
-        result.task_id !== taskId ||
-        result.map_index !== parsedMapIndex ||
-        result.try_number !== tryNumber
-      ) {
-        throw new Error("Parameter snapshot identity mismatch");
+      for (const { data } of [jsonConf, operatorYaml]) {
+        if (
+          data.dag_id !== dagId ||
+          data.run_id !== runId ||
+          data.task_id !== taskId ||
+          data.map_index !== parsedMapIndex
+        ) {
+          throw new Error("Parameter snapshot identity mismatch");
+        }
       }
 
-      return result;
+      return { dag_json: jsonConf.data.json_conf, operator_yaml: operatorYaml.data.operator_yaml };
     },
-    queryKey: ["task-parameters", dagId, runId, taskId, parsedMapIndex, tryNumber],
+    queryKey: ["task-parameters", dagId, runId, taskId, parsedMapIndex],
     refetchInterval: isStatePending(taskInstance?.state) ? refetchInterval : false,
   });
-  const onSelectTryNumber = (value: number) => {
-    const next = new URLSearchParams(searchParams);
-
-    next.set(SearchParamsKeys.TRY_NUMBER, String(value));
-    setSearchParams(next);
-  };
 
   return (
     <VStack align="stretch" gap={4} p={3}>
       <Heading size="md">任务参数</Heading>
-      {taskInstance === undefined ? undefined : (
-        <TaskTrySelect
-          onSelectTryNumber={onSelectTryNumber}
-          selectedTryNumber={tryNumber}
-          taskInstance={taskInstance}
-        />
-      )}
-      <Text>本次运行的只读快照，敏感值已脱敏。不包含针对单条输入动态展开的参数。</Text>
-      {validAttempt ? (
-        query.isPending ? (
-          <Spinner />
-        ) : query.isError ? (
-          <Text role="alert">无法加载参数，请检查访问权限及所选尝试。</Text>
-        ) : (
-          <>
-            {(["dag_json", "operator_yaml"] as const).map((key) => {
-              const component = query.data[key] ?? undefined;
+      <Text>
+        任务运行后采集的只读参数快照，所有重试共用，敏感值已脱敏。不包含针对单条输入动态展开的参数。
+      </Text>
+      {query.isPending ? (
+        <Spinner />
+      ) : query.isError ? (
+        <Text role="alert">无法加载参数，请检查访问权限。</Text>
+      ) : (
+        <>
+          {(["dag_json", "operator_yaml"] as const).map((key) => {
+            const component = query.data[key] ?? undefined;
 
-              return (
-                <Box borderWidth="1px" key={key} p={3}>
-                  <Heading mb={2} size="sm">
-                    {key === "dag_json" ? "DAG JSON 参数" : "算子 YAML 参数"}
-                  </Heading>
-                  {component === undefined ? (
-                    <Text>本次尝试未采集参数快照。</Text>
-                  ) : (
-                    <>
-                      <Text>{collectionStates[component.status]}</Text>
-                      <Text fontSize="sm">
-                        {component.source} · {component.collected_at}
-                      </Text>
-                      <Text fontSize="xs" wordBreak="break-all">
-                        {component.fingerprint}
-                      </Text>
-                      {component.error !== undefined && component.error !== null && component.error !== "" ? (
-                        <Text role="alert">{component.error}</Text>
-                      ) : undefined}
-                      {key === "dag_json" ? (
-                        <>
+            return (
+              <Box borderWidth="1px" key={key} p={3}>
+                <Heading mb={2} size="sm">
+                  {key === "dag_json" ? "DAG JSON 参数" : "算子 YAML 参数"}
+                </Heading>
+                {component === undefined ? (
+                  <Text>该任务实例尚未采集参数快照。</Text>
+                ) : (
+                  <>
+                    <Text>{collectionStates[component.status]}</Text>
+                    <Text fontSize="sm">
+                      {component.source} · {component.collected_at}
+                    </Text>
+                    <Text fontSize="xs" wordBreak="break-all">
+                      {component.fingerprint}
+                    </Text>
+                    {component.error !== undefined && component.error !== null && component.error !== "" ? (
+                      <Text role="alert">{component.error}</Text>
+                    ) : undefined}
+                    {key === "dag_json" ? (
+                      <>
+                        <Heading mt={3} size="xs">
+                          提交的 json_conf
+                        </Heading>
+                        {component.submitted_present === true ? (
+                          <ConfigurationText language="json" value={component.submitted} />
+                        ) : (
+                          <Text>未提供</Text>
+                        )}
+                        <Heading mt={3} size="xs">
+                          运行时有效配置
+                        </Heading>
+                        <ConfigurationText language="json" value={component.effective} />
+                      </>
+                    ) : (
+                      (component.files ?? []).map((file) => (
+                        <details key={JSON.stringify([file.source, file.path, file.scope])}>
+                          <summary>
+                            {file.path} {file.scope}
+                          </summary>
+                          <Text>{file.source}</Text>
                           <Heading mt={3} size="xs">
-                            提交的 json_conf
+                            原始 YAML（已脱敏）
                           </Heading>
-                          {component.submitted_present === true ? (
-                            <ConfigurationText language="json" value={component.submitted} />
-                          ) : (
-                            <Text>未提供</Text>
-                          )}
+                          <ConfigurationText language="yaml" value={file.source_yaml} />
                           <Heading mt={3} size="xs">
                             运行时有效配置
                           </Heading>
-                          <ConfigurationText language="json" value={component.effective} />
-                        </>
-                      ) : (
-                        (component.files ?? []).map((file) => (
-                          <details key={JSON.stringify([file.source, file.path, file.scope])}>
-                            <summary>
-                              {file.path} {file.scope}
-                            </summary>
-                            <Text>{file.source}</Text>
-                            <Heading mt={3} size="xs">
-                              原始 YAML（已脱敏）
-                            </Heading>
-                            <ConfigurationText language="yaml" value={file.source_yaml} />
-                            <Heading mt={3} size="xs">
-                              运行时有效配置
-                            </Heading>
-                            <ConfigurationText language="yaml" value={file.effective} />
-                          </details>
-                        ))
-                      )}
-                    </>
-                  )}
-                </Box>
-              );
-            })}
-          </>
-        )
-      ) : (
-        <Text>本次尝试未采集参数快照。</Text>
+                          <ConfigurationText language="yaml" value={file.effective} />
+                        </details>
+                      ))
+                    )}
+                  </>
+                )}
+              </Box>
+            );
+          })}
+        </>
       )}
     </VStack>
   );

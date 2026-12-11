@@ -30,6 +30,7 @@ import pytest
 from sqlalchemy import delete, func, select, update
 
 from airflow._shared.timezones.timezone import datetime
+from airflow.api_fastapi.execution_api.datamodels.ray_dashboard import RayDashboardIngestionPayload
 from airflow.dag_processing.bundles.manager import DagBundlesManager
 from airflow.dag_processing.dagbag import DagBag, sync_bag_to_db
 from airflow.jobs.job import Job
@@ -42,7 +43,11 @@ from airflow.models.ray_dashboard import (
     upsert_ray_dashboard_task_instance,
 )
 from airflow.models.renderedtifields import RenderedTaskInstanceFields as RTIF
-from airflow.models.task_parameters import TaskParameterSnapshot
+from airflow.models.task_parameters import (
+    TaskAttemptParameterSnapshot,
+    TaskParameterSnapshot,
+    store_task_parameters,
+)
 from airflow.models.taskinstancehistory import TaskInstanceHistory
 from airflow.models.taskmap import TaskMap
 from airflow.models.trigger import Trigger
@@ -6694,15 +6699,14 @@ class TestTaskParameters:
             run_id=ti.run_id,
             task_id=ti.task_id,
             map_index=ti.map_index,
-            try_number=ti.try_number,
-            dag_json={
-                "status": "captured",
-                "effective": {"count": 42},
-                "collected_at": "2026-12-10T00:00:00Z",
-                "source": "submission",
-                "fingerprint": "test",
-            },
         )
+        snapshot.dag_json = {
+            "status": "captured",
+            "effective": {"count": 42},
+            "collected_at": "2026-12-10T00:00:00Z",
+            "source": "submission",
+            "fingerprint": "test",
+        }
         session.add(snapshot)
         session.commit()
         response = test_client.get(self._url(ti))
@@ -6724,3 +6728,144 @@ class TestTaskParameters:
             ).status_code
             == 403
         )
+
+    @pytest.mark.parametrize(
+        ("endpoint", "column"), [("json_conf", "dag_json"), ("operator_yaml", "operator_yaml")]
+    )
+    @pytest.mark.parametrize("map_index", [-1, 0, 1])
+    def test_instance_component_is_independent_of_retries(
+        self, test_client, session, create_task_instance, endpoint, column, map_index
+    ):
+        ti = create_task_instance(task_id="instance_parameters", state=State.RUNNING, map_index=map_index)
+        ti.try_number = 0
+        session.commit()
+        url = self._url(ti).split("?")[0] + f"/{endpoint}"
+        missing = test_client.get(url)
+        assert missing.status_code == 200
+        assert missing.json()[endpoint] is None
+        assert "try_number" not in missing.json()
+        identity = dict(dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id, map_index=map_index)
+        component = {
+            "status": "captured",
+            "submitted_present": True,
+            "submitted": {"count": 2, "password": "hidden-secret"},
+            "effective": {"count": 4, "password": "hidden-secret"},
+            "files": [
+                {
+                    "path": "config.yaml",
+                    "source": "package",
+                    "source_yaml": "count: 2\npassword: hidden-secret",
+                    "effective": {"count": 4, "password": "hidden-secret"},
+                }
+            ],
+            "collected_at": "2026-12-10T00:00:00Z",
+            "source": "submission",
+            "fingerprint": "original",
+        }
+        snapshot = TaskParameterSnapshot(**identity)
+        session.add(snapshot)
+        setattr(snapshot, column, component)
+        ti.try_number = 1
+        session.commit()
+        original = test_client.get(url)
+        assert original.status_code == 200
+        data = original.json()
+        assert data[endpoint]["effective"] == {"count": 4, "password": "***"}
+        assert "hidden-secret" not in original.text
+        assert data[endpoint]["files"][0]["effective"]["password"] == "***"
+        assert "try_number" not in data
+        assert ("operator_yaml" if endpoint == "json_conf" else "json_conf") not in data
+        TaskInstanceHistory.record_ti(ti, session=session)
+        ti.try_number = 2
+        session.add(
+            TaskAttemptParameterSnapshot(
+                **identity,
+                try_number=2,
+                **{column: {**component, "effective": {"count": 99}, "fingerprint": "later"}},
+            )
+        )
+        session.commit()
+        assert test_client.get(url).json() == data
+        # Query strings from links to other tabs cannot select a different snapshot.
+        assert test_client.get(url + "?try_number=999").json() == data
+        assert test_client.get(url.replace(f"/{map_index}/parameters", "/99/parameters")).status_code == 404
+
+    @pytest.mark.parametrize(
+        ("endpoint", "column"), [("json_conf", "dag_json"), ("operator_yaml", "operator_yaml")]
+    )
+    def test_component_first_collected_on_retry(
+        self, test_client, session, create_task_instance, endpoint, column
+    ):
+        ti = create_task_instance(task_id="late_parameter_component", state=State.RUNNING)
+        ti.try_number = 2
+        identity = dict(dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id, map_index=ti.map_index)
+        snapshot = TaskParameterSnapshot(**identity)
+        session.add(snapshot)
+        setattr(
+            snapshot,
+            column,
+            {
+                "status": "captured",
+                "effective": {"count": 42},
+                "collected_at": "2026-12-10T00:00:00Z",
+                "source": "submission",
+                "fingerprint": "test",
+            },
+        )
+        session.commit()
+        response = test_client.get(self._url(ti).split("?")[0] + f"/{endpoint}")
+        assert response.status_code == 200
+        assert response.json()[endpoint]["effective"] == {"count": 42}
+
+    @pytest.mark.parametrize("endpoint", ["json_conf", "operator_yaml"])
+    def test_component_missing_task(self, test_client, endpoint):
+        response = test_client.get(f"/dags/missing/dagRuns/run/taskInstances/task/-1/parameters/{endpoint}")
+        assert response.status_code == 404
+
+    @pytest.mark.parametrize("endpoint", ["json_conf", "operator_yaml"])
+    def test_component_unauthorized(self, unauthorized_test_client, endpoint):
+        response = unauthorized_test_client.get(
+            f"/dags/example/dagRuns/run/taskInstances/task/-1/parameters/{endpoint}"
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.parametrize("endpoint", ["json_conf", "operator_yaml"])
+    def test_component_requires_dag_permission(self, test_client, session, create_task_instance, endpoint):
+        ti = create_task_instance(task_id="protected_parameters", state=State.RUNNING)
+        session.commit()
+        with mock.patch(
+            "airflow.api_fastapi.auth.managers.simple.simple_auth_manager.SimpleAuthManager.is_authorized_dag",
+            autospec=True,
+            return_value=False,
+        ):
+            response = test_client.get(self._url(ti).split("?")[0] + f"/{endpoint}")
+        assert response.status_code == 403
+
+    @pytest.mark.parametrize(
+        ("endpoint", "column"), [("json_conf", "dag_json"), ("operator_yaml", "operator_yaml")]
+    )
+    @pytest.mark.parametrize("initial_status", ["pending", "failed"])
+    def test_retry_completion_is_visible_through_instance_endpoint(
+        self, test_client, session, create_task_instance, endpoint, column, initial_status
+    ):
+        ti = create_task_instance(task_id="completed_parameters", state=State.RUNNING)
+        ti.try_number = 1
+        identity = dict(dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id, map_index=ti.map_index)
+        component = {"status": initial_status, "collected_at": "2026-12-10T00:00:00Z", "source": "runtime"}
+
+        def upload(value):
+            payload = RayDashboardIngestionPayload.model_validate(
+                {"try_number": ti.try_number, "parameter_snapshot": {**identity, column: value}}
+            )
+            store_task_parameters(task_instance=ti, payload=payload, session=session)
+            session.commit()
+
+        upload(component)
+        url = self._url(ti).split("?")[0] + f"/{endpoint}"
+        assert test_client.get(url).json()[endpoint]["status"] == initial_status
+        ti.try_number = 2
+        upload({**component, "status": "captured", "effective": {"count": 4}})
+        response = test_client.get(url)
+        assert response.status_code == 200
+        assert response.json()[endpoint]["status"] == "captured"
+        assert response.json()[endpoint]["effective"] == {"count": 4}
