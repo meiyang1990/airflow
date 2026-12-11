@@ -74,6 +74,8 @@ describe("TaskParameters", () => {
     render(<TaskParameters />, { wrapper: Wrapper });
     expect(await screen.findByText(/historical-input/u)).toBeInTheDocument();
     expect(screen.getByText(/submitted-input/u)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "任务参数" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "运行时有效配置" })).toBeInTheDocument();
     expect(axios.get).toHaveBeenCalledWith(expect.stringContaining("/task/-1/parameters"), {
       params: { try_number: 1 },
     });
@@ -110,7 +112,7 @@ describe("TaskParameters", () => {
   it("shows a missing state instead of current configuration", async () => {
     vi.mocked(axios.get).mockResolvedValue({ data: { ...identity, dag_json: null, operator_yaml: null } });
     render(<TaskParameters />, { wrapper: Wrapper });
-    expect(await screen.findAllByText("taskParameters.missing")).toHaveLength(2);
+    expect(await screen.findAllByText("本次尝试未采集参数快照。")).toHaveLength(2);
     expect(screen.queryByText(/historical-input/u)).not.toBeInTheDocument();
   });
 
@@ -145,12 +147,17 @@ describe("TaskParameters", () => {
     expect(blocks[1]?.querySelector("span[style*=color]")).toBeInTheDocument();
   });
 
-  it.each(["pending", "failed", "not_applicable"])("shows the %s collection state", async (status) => {
+  it.each([
+    ["pending", "采集中（尚不完整）"],
+    ["captured", "已采集"],
+    ["failed", "采集不完整或失败"],
+    ["not_applicable", "不适用"],
+  ])("shows the %s collection state", async (status, label) => {
     vi.mocked(axios.get).mockResolvedValue({
       data: { ...identity, dag_json: null, operator_yaml: { ...component, status } },
     });
     render(<TaskParameters />, { wrapper: Wrapper });
-    expect(await screen.findByText(`taskParameters.states.${status}`)).toBeInTheDocument();
+    expect(await screen.findByText(label)).toBeInTheDocument();
   });
 
   it("does not render a previous attempt response after switching", async () => {
@@ -169,7 +176,7 @@ describe("TaskParameters", () => {
       data: { ...identity, dag_json: null, operator_yaml: null, try_number: 2 },
     });
     view.rerender(<TaskParameters />);
-    await screen.findAllByText("taskParameters.missing");
+    await screen.findAllByText("本次尝试未采集参数快照。");
     expect(deliver).toBeTypeOf("function");
     deliver?.({ data: { ...identity, dag_json: component, operator_yaml: null } });
     await waitFor(() => expect(screen.queryByText(/historical-input/u)).not.toBeInTheDocument());

@@ -16,10 +16,11 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+
+/* eslint-disable i18next/no-literal-string -- Task parameter text is intentionally Chinese. */
 import { Box, Flex, Heading, Spinner, Text, VStack } from "@chakra-ui/react";
 import { useQuery } from "@tanstack/react-query";
 import axios from "axios";
-import { useTranslation } from "react-i18next";
 import { useParams, useSearchParams } from "react-router-dom";
 import { stringify } from "yaml";
 
@@ -32,6 +33,13 @@ import { SearchParamsKeys } from "src/constants/searchParams";
 import { useColorMode } from "src/context/colorMode";
 import { isStatePending, useAutoRefresh } from "src/utils";
 import { oneDark, oneLight, SyntaxHighlighter } from "src/utils/syntaxHighlighter";
+
+const collectionStates = {
+  captured: "已采集",
+  failed: "采集不完整或失败",
+  not_applicable: "不适用",
+  pending: "采集中（尚不完整）",
+};
 
 const formatConfiguration = (value: unknown, language: "json" | "yaml") => {
   if (value === undefined) {
@@ -92,7 +100,6 @@ const ConfigurationText = ({
 };
 
 export const TaskParameters = () => {
-  const { t: translate } = useTranslation("dag");
   const { dagId = "", mapIndex = "-1", runId = "", taskId = "" } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const parsedMapIndex = Number(mapIndex);
@@ -138,7 +145,7 @@ export const TaskParameters = () => {
 
   return (
     <VStack align="stretch" gap={4} p={3}>
-      <Heading size="md">{translate("taskParameters.title")}</Heading>
+      <Heading size="md">任务参数</Heading>
       {taskInstance === undefined ? undefined : (
         <TaskTrySelect
           onSelectTryNumber={onSelectTryNumber}
@@ -146,12 +153,12 @@ export const TaskParameters = () => {
           taskInstance={taskInstance}
         />
       )}
-      <Text>{translate("taskParameters.sanitized")}</Text>
+      <Text>本次运行的只读快照，敏感值已脱敏。不包含针对单条输入动态展开的参数。</Text>
       {validAttempt ? (
         query.isPending ? (
           <Spinner />
         ) : query.isError ? (
-          <Text role="alert">{translate("taskParameters.loadError")}</Text>
+          <Text role="alert">无法加载参数，请检查访问权限及所选尝试。</Text>
         ) : (
           <>
             {(["dag_json", "operator_yaml"] as const).map((key) => {
@@ -160,13 +167,13 @@ export const TaskParameters = () => {
               return (
                 <Box borderWidth="1px" key={key} p={3}>
                   <Heading mb={2} size="sm">
-                    {translate(`taskParameters.${key}`)}
+                    {key === "dag_json" ? "DAG JSON 参数" : "算子 YAML 参数"}
                   </Heading>
                   {component === undefined ? (
-                    <Text>{translate("taskParameters.missing")}</Text>
+                    <Text>本次尝试未采集参数快照。</Text>
                   ) : (
                     <>
-                      <Text>{translate(`taskParameters.states.${component.status}`)}</Text>
+                      <Text>{collectionStates[component.status]}</Text>
                       <Text fontSize="sm">
                         {component.source} · {component.collected_at}
                       </Text>
@@ -179,15 +186,15 @@ export const TaskParameters = () => {
                       {key === "dag_json" ? (
                         <>
                           <Heading mt={3} size="xs">
-                            {translate("taskParameters.submitted")}
+                            提交的 json_conf
                           </Heading>
                           {component.submitted_present === true ? (
                             <ConfigurationText language="json" value={component.submitted} />
                           ) : (
-                            <Text>{translate("taskParameters.notProvided")}</Text>
+                            <Text>未提供</Text>
                           )}
                           <Heading mt={3} size="xs">
-                            {translate("taskParameters.effective")}
+                            运行时有效配置
                           </Heading>
                           <ConfigurationText language="json" value={component.effective} />
                         </>
@@ -199,11 +206,11 @@ export const TaskParameters = () => {
                             </summary>
                             <Text>{file.source}</Text>
                             <Heading mt={3} size="xs">
-                              {translate("taskParameters.sourceYaml")}
+                              原始 YAML（已脱敏）
                             </Heading>
                             <ConfigurationText language="yaml" value={file.source_yaml} />
                             <Heading mt={3} size="xs">
-                              {translate("taskParameters.effective")}
+                              运行时有效配置
                             </Heading>
                             <ConfigurationText language="yaml" value={file.effective} />
                           </details>
@@ -217,7 +224,7 @@ export const TaskParameters = () => {
           </>
         )
       ) : (
-        <Text>{translate("taskParameters.missing")}</Text>
+        <Text>本次尝试未采集参数快照。</Text>
       )}
     </VStack>
   );
