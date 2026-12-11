@@ -30,6 +30,8 @@ Required:
   <airflow-image>  Full Airflow image, for example:
                    ccr-2owfeef4-pub.cnc.bj.baidubce.com/airflow/airflow:3.2.1-source-20260920183823
 
+Target Kubernetes context: baidu-common-service (independent of the current context).
+
 Optional environment variables:
   NAMESPACE                 Kubernetes namespace. Default: bigdata
   RELEASE_NAME              Helm release name. Default: airflow
@@ -72,11 +74,11 @@ apply_manifest_in_namespace() {
     local manifest="${1}"
 
     if [[ "${NAMESPACE}" == "bigdata" ]]; then
-        kubectl -n "${NAMESPACE}" apply -f "${manifest}"
+        kubectl --context "${KUBE_CONTEXT}" -n "${NAMESPACE}" apply -f "${manifest}"
         return
     fi
 
-    sed "s/namespace: bigdata/namespace: ${NAMESPACE}/" "${manifest}" | kubectl apply -f -
+    sed "s/namespace: bigdata/namespace: ${NAMESPACE}/" "${manifest}" | kubectl --context "${KUBE_CONTEXT}" apply -f -
 }
 
 parse_airflow_image() {
@@ -119,6 +121,7 @@ AIRFLOW_IMAGE="${1}"
 parse_airflow_image "${AIRFLOW_IMAGE}"
 
 REPO_ROOT="$(find_repo_root)"
+readonly KUBE_CONTEXT="baidu-common-service"
 NAMESPACE="${NAMESPACE:-bigdata}"
 RELEASE_NAME="${RELEASE_NAME:-airflow}"
 VALUES_FILE="${VALUES_FILE:-${REPO_ROOT}/deploy/helm/baidu-k8s.yaml}"
@@ -142,6 +145,7 @@ if [[ ! -d "${CHART_DIR}" ]]; then
 fi
 
 echo "Deploying Airflow to Baidu Cloud Kubernetes"
+echo "  context:    ${KUBE_CONTEXT}"
 echo "  namespace:  ${NAMESPACE}"
 echo "  release:    ${RELEASE_NAME}"
 echo "  image:      ${AIRFLOW_IMAGE}"
@@ -151,7 +155,7 @@ echo "  values:     ${VALUES_FILE}"
 echo "  chart:      ${CHART_DIR}"
 echo
 
-kubectl create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl apply -f -
+kubectl --context "${KUBE_CONTEXT}" create namespace "${NAMESPACE}" --dry-run=client -o yaml | kubectl --context "${KUBE_CONTEXT}" apply -f -
 
 if [[ -n "${SSH_PRIVATE_KEY_PATH:-}" ]]; then
     if [[ ! -f "${SSH_PRIVATE_KEY_PATH}" ]]; then
@@ -159,11 +163,11 @@ if [[ -n "${SSH_PRIVATE_KEY_PATH:-}" ]]; then
         exit 1
     fi
 
-    kubectl -n "${NAMESPACE}" create secret generic "${SSH_SECRET_NAME}" \
+    kubectl --context "${KUBE_CONTEXT}" -n "${NAMESPACE}" create secret generic "${SSH_SECRET_NAME}" \
         --from-file=gitSshKey="${SSH_PRIVATE_KEY_PATH}" \
-        --dry-run=client -o yaml | kubectl apply -f -
+        --dry-run=client -o yaml | kubectl --context "${KUBE_CONTEXT}" apply -f -
 else
-    if ! kubectl -n "${NAMESPACE}" get secret "${SSH_SECRET_NAME}" >/dev/null 2>&1; then
+    if ! kubectl --context "${KUBE_CONTEXT}" -n "${NAMESPACE}" get secret "${SSH_SECRET_NAME}" >/dev/null 2>&1; then
         echo "Secret ${SSH_SECRET_NAME} does not exist in namespace ${NAMESPACE}." >&2
         echo "Set SSH_PRIVATE_KEY_PATH=/path/to/private_key to create it automatically." >&2
         exit 1
@@ -182,6 +186,7 @@ fi
 # The chart has existing client-side managed resources, so do not switch
 # their apply strategy implicitly during an image-only deployment.
 helm upgrade --install "${RELEASE_NAME}" "${CHART_DIR}" \
+    --kube-context "${KUBE_CONTEXT}" \
     -n "${NAMESPACE}" \
     -f "${VALUES_FILE}" \
     --server-side=false \
@@ -197,15 +202,15 @@ if [[ "${SKIP_ROLLOUT_WAIT}" != "true" ]]; then
         "${RELEASE_NAME}-dag-processor" \
         "${RELEASE_NAME}-triggerer"
     do
-        if kubectl -n "${NAMESPACE}" get deployment "${deployment}" >/dev/null 2>&1; then
-            kubectl -n "${NAMESPACE}" rollout status "deployment/${deployment}" --timeout="${WAIT_TIMEOUT}"
+        if kubectl --context "${KUBE_CONTEXT}" -n "${NAMESPACE}" get deployment "${deployment}" >/dev/null 2>&1; then
+            kubectl --context "${KUBE_CONTEXT}" -n "${NAMESPACE}" rollout status "deployment/${deployment}" --timeout="${WAIT_TIMEOUT}"
         fi
     done
 fi
 
 echo
-helm -n "${NAMESPACE}" status "${RELEASE_NAME}"
+helm --kube-context "${KUBE_CONTEXT}" -n "${NAMESPACE}" status "${RELEASE_NAME}"
 echo
-kubectl -n "${NAMESPACE}" get pods
+kubectl --context "${KUBE_CONTEXT}" -n "${NAMESPACE}" get pods
 echo
-kubectl -n "${NAMESPACE}" get svc
+kubectl --context "${KUBE_CONTEXT}" -n "${NAMESPACE}" get svc
