@@ -18,7 +18,7 @@
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "@testing-library/jest-dom";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import axios from "axios";
 import { type PropsWithChildren, useMemo } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
@@ -96,17 +96,18 @@ describe("TaskParameters", () => {
     mockSnapshot({ dag_json: component, operator_yaml: null });
   });
 
-  it("shows submitted and effective JSON without requiring Ray data", async () => {
+  it("shows only submitted JSON without requiring Ray data", async () => {
     render(<TaskParameters />, { wrapper: TestWrapper });
-    expect(await screen.findByText(/historical-input/u)).toBeInTheDocument();
+    expect(await screen.findByText(/submitted-input/u)).toBeInTheDocument();
+    expect(screen.queryByText(/historical-input/u)).not.toBeInTheDocument();
     expect(screen.getByText(/submitted-input/u)).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "任务参数" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "运行时有效配置" })).toBeInTheDocument();
+    expect(screen.queryByText("运行时有效配置")).not.toBeInTheDocument();
     expect(axios.get).toHaveBeenCalledWith(expect.stringContaining("/task/-1/parameters/json_conf"));
     expect(axios.get).toHaveBeenCalledWith(expect.stringContaining("/task/-1/parameters/operator_yaml"));
   });
 
-  it("formats string JSON and highlights both JSON sections", async () => {
+  it("formats and highlights submitted string JSON", async () => {
     mockSnapshot({
       dag_json: { ...component, submitted: '{"input":"serialized-input","enabled":true}' },
       operator_yaml: null,
@@ -116,10 +117,9 @@ describe("TaskParameters", () => {
     await screen.findByText(/serialized-input/u);
     const blocks = container.querySelectorAll("code.language-json");
 
-    expect(blocks).toHaveLength(2);
+    expect(blocks).toHaveLength(1);
     expect(blocks[0]).toHaveTextContent('"enabled": true');
     expect(blocks[0]?.querySelector("span[style*=color]")).toBeInTheDocument();
-    expect(blocks[1]?.querySelector("span[style*=color]")).toBeInTheDocument();
     expect(container.querySelector("textarea")).not.toBeInTheDocument();
   });
 
@@ -136,7 +136,7 @@ describe("TaskParameters", () => {
     expect(screen.queryByText(/historical-input/u)).not.toBeInTheDocument();
   });
 
-  it("shows YAML source and effective overrides", async () => {
+  it("shows only YAML source without effective overrides", async () => {
     mockSnapshot({
       dag_json: null,
       operator_yaml: {
@@ -157,11 +157,56 @@ describe("TaskParameters", () => {
     expect(await screen.findByText(/configs\/actual.yaml/u)).toBeInTheDocument();
     const blocks = container.querySelectorAll("code.language-yaml");
 
-    expect(blocks).toHaveLength(2);
+    expect(blocks).toHaveLength(1);
     expect(blocks[0]).toHaveTextContent("count: 2");
-    expect(blocks[1]).toHaveTextContent("count: 4");
+    expect(container).not.toHaveTextContent("count: 4");
+    expect(screen.queryByText("运行时有效配置")).not.toBeInTheDocument();
     expect(blocks[0]?.querySelector("span[style*=color]")).toBeInTheDocument();
-    expect(blocks[1]?.querySelector("span[style*=color]")).toBeInTheDocument();
+  });
+
+  it("starts both parameter sections collapsed and lets users toggle them independently", async () => {
+    const { container } = render(<TaskParameters />, { wrapper: TestWrapper });
+    const jsonSummary = await screen.findByText("DAG JSON 参数");
+    const yamlSummary = screen.getByText("算子 YAML 参数");
+    const jsonSection = jsonSummary.closest("details");
+    const yamlSection = yamlSummary.closest("details");
+
+    expect(jsonSection).not.toHaveAttribute("open");
+    expect(yamlSection).not.toHaveAttribute("open");
+    expect(container.querySelectorAll("details[open]")).toHaveLength(0);
+    fireEvent.click(jsonSummary);
+    expect(jsonSection).toHaveAttribute("open");
+    expect(yamlSection).not.toHaveAttribute("open");
+    fireEvent.click(yamlSummary);
+    expect(yamlSection).toHaveAttribute("open");
+    fireEvent.click(jsonSummary);
+    expect(jsonSection).not.toHaveAttribute("open");
+    expect(yamlSection).toHaveAttribute("open");
+  });
+
+  it.each([
+    ["pending", "已采集"],
+    ["failed", "采集不完整或失败"],
+  ])("shows %s YAML with a complete actor upload correctly", async (status, label) => {
+    mockSnapshot({
+      dag_json: null,
+      operator_yaml: {
+        ...component,
+        files: [
+          {
+            effective: { count: 2 },
+            path: "actor.yaml",
+            scope: "actor-1",
+            source: "runtime_package",
+            source_yaml: "count: 2",
+          },
+        ],
+        status,
+      },
+    });
+    render(<TaskParameters />, { wrapper: TestWrapper });
+    expect(await screen.findByText(label)).toBeInTheDocument();
+    expect(screen.queryByText("采集中（尚不完整）")).not.toBeInTheDocument();
   });
 
   it.each([
@@ -178,14 +223,14 @@ describe("TaskParameters", () => {
   it("keeps the same parameters when the attempt changes", async () => {
     const view = render(<TaskParameters />, { wrapper: TestWrapper });
 
-    await screen.findByText(/historical-input/u);
+    await screen.findByText(/submitted-input/u);
     expect(axios.get).toHaveBeenCalledTimes(2);
     vi.mocked(useSearchParams).mockReturnValue([new URLSearchParams({ try_number: "2" }), vi.fn()]);
     vi.mocked(queries.useTaskInstanceServiceGetMappedTaskInstance).mockReturnValue({
       data: { try_number: 2 },
     } as unknown as ReturnType<typeof queries.useTaskInstanceServiceGetMappedTaskInstance>);
     view.rerender(<TaskParameters />);
-    expect(screen.getByText(/historical-input/u)).toBeInTheDocument();
+    expect(screen.getByText(/submitted-input/u)).toBeInTheDocument();
     expect(axios.get).toHaveBeenCalledTimes(2);
     expect(useSearchParams).not.toHaveBeenCalled();
   });

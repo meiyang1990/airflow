@@ -31,7 +31,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from airflow._shared.secrets_masker import redact, should_hide_value_for_key
 from airflow._shared.timezones import timezone
 from airflow.models.base import Base, StringID
-from airflow.utils.sqlalchemy import ExtendedJSON, UtcDateTime
+from airflow.utils.sqlalchemy import ExtendedJSON, UtcDateTime, next_timestamp_version
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
@@ -144,6 +144,8 @@ class TaskParameterSnapshot(Base):
     operator_yaml: Mapped[dict[str, Any] | None] = mapped_column(ExtendedJSON, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(UtcDateTime, default=timezone.utcnow, nullable=False)
 
+    __mapper_args__ = {"version_id_col": updated_at, "version_id_generator": False}
+
     __table_args__ = (
         ForeignKeyConstraint(
             [dag_id, task_id, run_id, map_index],
@@ -170,14 +172,14 @@ def parameter_fingerprint(component: dict) -> str:
 def store_task_parameters(
     *, task_instance: TaskInstance, payload: RayDashboardIngestionPayload, session: Session
 ) -> TaskParameterSnapshot:
-    """Serialize concurrent writes by locking the owning task before calling this."""
+    """Merge a snapshot using timestamp CAS; stale writers must retry from fresh data."""
     identity = dict(
         dag_id=task_instance.dag_id,
         run_id=task_instance.run_id,
         task_id=task_instance.task_id,
         map_index=task_instance.map_index,
     )
-    snapshot = session.scalar(select(TaskParameterSnapshot).filter_by(**identity).with_for_update())
+    snapshot = session.scalar(select(TaskParameterSnapshot).filter_by(**identity))
     changed = snapshot is None
     if snapshot is None:
         snapshot = TaskParameterSnapshot(**identity)
@@ -263,6 +265,6 @@ def store_task_parameters(
         setattr(snapshot, key, safe)
         changed = True
     if changed:
-        snapshot.updated_at = timezone.utcnow()
+        snapshot.updated_at = next_timestamp_version(snapshot.updated_at)
         session.flush()
     return snapshot

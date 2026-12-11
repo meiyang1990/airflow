@@ -71,6 +71,7 @@ from airflow.api_fastapi.execution_api.datamodels.taskinstance import (
     TISuccessStatePayload,
     TITerminalStatePayload,
 )
+from airflow.api_fastapi.execution_api.ray_dashboard_session import RayDashboardSessionDep
 from airflow.api_fastapi.execution_api.ray_dashboard_tokens import (
     RAY_DASHBOARD_STATIC_INGESTION_CLAIM,
     validate_ray_dashboard_ingestion_claims,
@@ -704,7 +705,7 @@ def ti_skip_downstream(
 def put_ray_dashboard_metadata(
     task_instance_id: UUID,
     payload: RayDashboardMetadataPayload,
-    session: SessionDep,
+    session: RayDashboardSessionDep,
 ) -> RayDashboardWriteResponse:
     """Publish Ray Dashboard metadata for a running task instance attempt."""
     bind_contextvars(ti_id=str(task_instance_id))
@@ -745,12 +746,12 @@ def put_ray_dashboard_metadata(
 def ingest_ray_dashboard_snapshots(
     task_instance_id: UUID,
     payload: RayDashboardIngestionPayload,
-    session: SessionDep,
+    session: RayDashboardSessionDep,
     token=CurrentTIToken,
 ) -> RayDashboardIngestionResponse:
     """Ingest Ray Dashboard section snapshots collected by a Ray driver."""
     bind_contextvars(ti_id=str(task_instance_id))
-    task_instance = session.scalar(select(TI).where(TI.id == task_instance_id).with_for_update())
+    task_instance = session.scalar(select(TI).where(TI.id == task_instance_id))
     if task_instance is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Task Instance not found")
 
@@ -769,6 +770,8 @@ def ingest_ray_dashboard_snapshots(
             status.HTTP_403_FORBIDDEN,
             "Ray Dashboard ingestion token does not match task instance try number",
         )
+
+    session.info["ray_dashboard_attempt"] = (task_instance_id, payload.try_number)
 
     if payload.parameter_snapshot is not None:
         parameters = payload.parameter_snapshot
@@ -838,7 +841,7 @@ def ingest_ray_dashboard_snapshots(
 def post_ray_dashboard_snapshot(
     task_instance_id: UUID,
     payload: RayDashboardSnapshotPayload,
-    session: SessionDep,
+    session: RayDashboardSessionDep,
 ) -> RayDashboardWriteResponse:
     """Publish a Ray Dashboard section snapshot for a task instance attempt."""
     bind_contextvars(ti_id=str(task_instance_id))
@@ -879,7 +882,7 @@ def post_ray_dashboard_snapshot(
 def post_ray_dashboard_metric_samples(
     task_instance_id: UUID,
     payload: RayDashboardMetricSamplesPayload,
-    session: SessionDep,
+    session: RayDashboardSessionDep,
 ) -> RayDashboardWriteResponse:
     """Publish directly collected Ray metric samples for a task instance attempt."""
     bind_contextvars(ti_id=str(task_instance_id))

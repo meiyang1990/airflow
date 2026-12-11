@@ -18,7 +18,8 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from unittest import mock
 from uuid import UUID, uuid4
@@ -35,11 +36,14 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from airflow._shared.observability.traces import OverrideableRandomIdGenerator
 from airflow._shared.timezones import timezone
 from airflow.api_fastapi.auth.tokens import JWTValidator
+from airflow.api_fastapi.execution_api import ray_dashboard_session
 from airflow.api_fastapi.execution_api.app import lifespan
+from airflow.api_fastapi.execution_api.datamodels.ray_dashboard import RayDashboardIngestionPayload
 from airflow.api_fastapi.execution_api.datamodels.token import TIToken
 from airflow.api_fastapi.execution_api.routes.task_instances import _emit_task_span
 from airflow.api_fastapi.execution_api.security import _jwt_bearer
@@ -53,7 +57,7 @@ from airflow.models.ray_dashboard import (
     RayDashboardSnapshot,
     get_ray_dashboard_task_instance,
 )
-from airflow.models.task_parameters import TaskParameterSnapshot
+from airflow.models.task_parameters import TaskParameterSnapshot, store_task_parameters
 from airflow.models.taskinstance import TaskInstance
 from airflow.models.taskinstancehistory import TaskInstanceHistory
 from airflow.providers.standard.operators.empty import EmptyOperator
@@ -179,9 +183,256 @@ def _set_ray_dashboard_ingestion_token(exec_app, ti, **claim_overrides):
     exec_app.dependency_overrides[_jwt_bearer] = mock_jwt_bearer
 
 
+@pytest.fixture
+def fixed_dashboard_token():
+    with conf_vars({("api_auth", "ray_dashboard_ingestion_token"): "fixed-test-token"}):
+        yield
+
+
 class TestRayDashboardIngestion:
     def teardown_method(self):
         clear_db_runs()
+
+    @pytest.mark.backend("postgres")
+    @pytest.mark.usefixtures("fixed_dashboard_token")
+    @pytest.mark.parametrize("api_version", ["2026-12-10", "2026-12-11"])
+    def test_dashboard_lock_wait_is_bounded_for_all_writers(
+        self, client, exec_app, session, create_task_instance, api_version
+    ):
+        ti = create_task_instance(task_id="dashboard_lock_timeout", state=State.RUNNING)
+        session.commit()
+        _set_ray_dashboard_ingestion_token(exec_app, ti)
+        url = f"/execution/task-instances/{ti.id}/ray-dashboard"
+        headers = {"Airflow-API-Version": api_version, "Authorization": "Bearer fixed-test-token"}
+        body = {"try_number": ti.try_number, "sections": [{"section": "progress", "payload": {"done": 1}}]}
+        response = client.post(url + "/ingest", json=body, headers=headers)
+        assert response.status_code == 201, response.json()
+        dashboard_id = UUID(response.json()["dashboard_id"])
+        from airflow.models.ray_dashboard import RayDashboardTaskInstance
+
+        with Session(bind=session.get_bind()) as holder:
+            holder.scalar(
+                select(RayDashboardTaskInstance)
+                .where(RayDashboardTaskInstance.id == dashboard_id)
+                .with_for_update()
+            )
+            for method, suffix, payload in (
+                ("post", "/ingest", body),
+                ("put", "", {"status": "RUNNING"}),
+                ("post", "/snapshots", {"section": "progress", "payload": {"done": 2}}),
+                ("post", "/metrics", {"samples": []}),
+            ):
+                started = time.monotonic()
+                response = getattr(client, method)(
+                    url + suffix, json=payload, headers=headers if suffix == "/ingest" else {}
+                )
+                assert response.status_code == 503, response.json()
+                assert time.monotonic() - started < 2
+                assert response.headers["Retry-After"] == "1"
+            holder.rollback()
+        assert client.post(url + "/ingest", json=body, headers=headers).status_code == 201
+
+    def test_admission_rejects_before_opening_a_database_session(
+        self, client, exec_app, session, create_task_instance
+    ):
+        ti = create_task_instance(task_id="ingestion_admission", state=State.RUNNING)
+        session.commit()
+        _set_ray_dashboard_ingestion_token(exec_app, ti)
+        url = f"/execution/task-instances/{ti.id}/ray-dashboard/ingest"
+        body = {"try_number": ti.try_number, "sections": []}
+        slots = ray_dashboard_session._write_slots
+        assert slots.acquire(blocking=False)
+        assert slots.acquire(blocking=False)
+        try:
+            with mock.patch.object(ray_dashboard_session, "_create_dashboard_session") as create_session:
+                assert client.post(url, json=body).status_code == 503
+            create_session.assert_not_called()
+        finally:
+            slots.release()
+            slots.release()
+        assert client.post(url, json=body).status_code == 201
+
+    def test_parameter_cas_retries_preserve_concurrent_files(
+        self, client, exec_app, session, create_task_instance
+    ):
+        ti = create_task_instance(task_id="parameter_cas", state=State.RUNNING)
+        session.commit()
+        _set_ray_dashboard_ingestion_token(exec_app, ti)
+        identity = dict(dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id, map_index=ti.map_index)
+
+        def body(path):
+            return {
+                "try_number": ti.try_number,
+                "parameter_snapshot": {
+                    **identity,
+                    "operator_yaml": {
+                        "status": "pending",
+                        "source": "ray_runtime",
+                        "collected_at": "2026-12-11T00:00:00Z",
+                        "files": [
+                            {
+                                "source": "package",
+                                "path": path,
+                                "source_yaml": "count: 1",
+                                "effective": {"count": 1},
+                            }
+                        ],
+                    },
+                },
+            }
+
+        url = f"/execution/task-instances/{ti.id}/ray-dashboard/ingest"
+        assert client.post(url, json=body("initial.yaml")).status_code == 201
+        # Also exercise a clock that is behind the stored CAS version.
+        future_version = timezone.utcnow() + timedelta(days=1)
+        initial = session.scalar(select(TaskParameterSnapshot).filter_by(**identity))
+        initial.updated_at = future_version
+        session.commit()
+        with Session(bind=session.get_bind()) as stale, Session(bind=session.get_bind()) as winner:
+            old = stale.scalar(select(TaskParameterSnapshot).filter_by(**identity))
+            assert old is not None
+            store_task_parameters(
+                task_instance=ti, payload=RayDashboardIngestionPayload(**body("winner.yaml")), session=winner
+            )
+            winner.commit()
+            with pytest.raises(StaleDataError):
+                store_task_parameters(
+                    task_instance=ti,
+                    payload=RayDashboardIngestionPayload(**body("retry.yaml")),
+                    session=stale,
+                )
+            stale.rollback()
+        with mock.patch(
+            "airflow.api_fastapi.execution_api.routes.task_instances.store_task_parameters",
+            side_effect=StaleDataError("Concurrent parameter update"),
+        ):
+            response = client.post(url, json=body("retry.yaml"))
+            assert response.status_code == 503, response.json()
+            assert response.headers["Retry-After"] == "1"
+        assert client.post(url, json=body("retry.yaml")).status_code == 201
+        session.expire_all()
+        stored = session.scalar(select(TaskParameterSnapshot).filter_by(**identity))
+        assert stored.updated_at > future_version
+        assert {file["path"] for file in stored.operator_yaml["files"]} == {
+            "initial.yaml",
+            "winner.yaml",
+            "retry.yaml",
+        }
+
+    @pytest.mark.backend("postgres")
+    def test_duplicate_parameters_do_not_lock_the_task_row(
+        self, client, exec_app, session, create_task_instance
+    ):
+        ti = create_task_instance(task_id="parameter_no_task_lock", state=State.RUNNING)
+        session.commit()
+        _set_ray_dashboard_ingestion_token(exec_app, ti)
+        body = {
+            "try_number": ti.try_number,
+            "parameter_snapshot": {
+                "dag_id": ti.dag_id,
+                "run_id": ti.run_id,
+                "task_id": ti.task_id,
+                "map_index": ti.map_index,
+                "operator_yaml": {
+                    "status": "pending",
+                    "source": "ray_runtime",
+                    "collected_at": "2026-12-11T00:00:00Z",
+                    "files": [
+                        {
+                            "source": "package",
+                            "path": "same.yaml",
+                            "source_yaml": "count: 1",
+                            "effective": {"count": 1},
+                        }
+                    ],
+                },
+            },
+        }
+        url = f"/execution/task-instances/{ti.id}/ray-dashboard/ingest"
+        first = client.post(url, json=body)
+        assert first.status_code == 201, first.json()
+        with Session(bind=session.get_bind()) as holder:
+            holder.scalar(select(TaskInstance).where(TaskInstance.id == ti.id).with_for_update())
+            response = client.post(url, json=body)
+            assert response.status_code == 201, response.json()
+            assert response.json() == first.json()
+            holder.rollback()
+
+    @pytest.mark.backend("postgres")
+    def test_attempt_change_before_commit_rolls_back_parameter_writes(
+        self, client, exec_app, session, create_task_instance
+    ):
+        ti = create_task_instance(task_id="attempt_changes_while_ingesting", state=State.RUNNING)
+        session.commit()
+        _set_ray_dashboard_ingestion_token(exec_app, ti)
+        ti_id, old_try = ti.id, ti.try_number
+        identity = dict(dag_id=ti.dag_id, run_id=ti.run_id, task_id=ti.task_id, map_index=ti.map_index)
+
+        def advance_attempt(**kwargs):
+            result = store_task_parameters(**kwargs)
+            with Session(bind=session.get_bind()) as advance:
+                advance.execute(
+                    update(TaskInstance).where(TaskInstance.id == ti_id).values(try_number=old_try + 1)
+                )
+                advance.commit()
+            return result
+
+        with mock.patch(
+            "airflow.api_fastapi.execution_api.routes.task_instances.store_task_parameters",
+            side_effect=advance_attempt,
+        ):
+            response = client.post(
+                f"/execution/task-instances/{ti_id}/ray-dashboard/ingest",
+                json={
+                    "try_number": old_try,
+                    "parameter_snapshot": {
+                        **identity,
+                        "dag_json": {
+                            "status": "captured",
+                            "source": "submission",
+                            "collected_at": "2026-12-11T00:00:00Z",
+                            "effective": {"count": 1},
+                        },
+                    },
+                },
+            )
+        assert response.status_code == 403, response.json()
+        session.expire_all()
+        assert session.scalar(select(TaskParameterSnapshot).filter_by(**identity)) is None
+
+    @pytest.mark.backend("postgres", "mysql")
+    @pytest.mark.usefixtures("_use_real_jwt_bearer")
+    @pytest.mark.parametrize("api_version", ["2026-12-10", "2026-12-11"])
+    def test_busy_task_does_not_queue_ingestion_or_block_other_tasks(
+        self, client, session, create_task_instance, api_version
+    ):
+        busy = create_task_instance(task_id="busy_ingestion", state=State.RUNNING)
+        other = create_task_instance(dag_id="other_dag", task_id="other_ingestion", state=State.RUNNING)
+        session.commit()
+        busy_id, other_id = busy.id, other.id
+        body = {"try_number": busy.try_number, "sections": [{"section": "progress", "payload": {"done": 1}}]}
+        other_body = {**body, "try_number": other.try_number}
+        headers = {"Airflow-API-Version": api_version, "Authorization": "Bearer fixed-test-token"}
+        url = f"/execution/task-instances/{busy_id}/ray-dashboard/ingest"
+        with conf_vars({("api_auth", "ray_dashboard_ingestion_token"): "fixed-test-token"}):
+            with Session(bind=session.get_bind()) as lock_session:
+                lock_session.scalar(select(TaskInstance).where(TaskInstance.id == busy_id).with_for_update())
+                started = time.monotonic()
+                response = client.post(url, json=body, headers=headers)
+                assert response.status_code == 503, response.json()
+                assert response.headers["Retry-After"] == "1"
+                assert time.monotonic() - started < 5
+                response = client.post(
+                    f"/execution/task-instances/{other_id}/ray-dashboard/ingest",
+                    json=other_body,
+                    headers=headers,
+                )
+                assert response.status_code == 201, response.json()
+                lock_session.rollback()
+            response = client.post(url, json=body, headers=headers)
+            assert response.status_code == 201, response.json()
+            body["try_number"] += 1
+            assert client.post(url, json=body, headers=headers).status_code == 403
 
     def test_parameter_snapshot_is_immutable_and_does_not_create_dashboard(
         self, client, exec_app, session, create_task_instance

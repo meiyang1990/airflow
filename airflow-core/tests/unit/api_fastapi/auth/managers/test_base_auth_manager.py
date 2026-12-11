@@ -16,6 +16,7 @@
 # under the License.
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -255,6 +256,25 @@ class TestBaseAuthManager:
             await auth_manager.get_user_from_token(token)
 
         mock_is_revoked.assert_called_once_with("some-jti")
+
+    @pytest.mark.asyncio
+    async def test_revocation_database_lookup_does_not_run_on_event_loop(self, auth_manager):
+        event_loop_thread = threading.get_ident()
+        validator = AsyncMock(spec=JWTValidator)
+        validator.avalidated_claims.return_value = {"jti": "some-jti"}
+
+        def check_revocation(jti):
+            assert threading.get_ident() != event_loop_thread
+            assert jti == "some-jti"
+            return False
+
+        with (
+            patch.object(auth_manager, "_get_token_validator", return_value=validator),
+            patch("airflow.models.revoked_token.RevokedToken.is_revoked", side_effect=check_revocation),
+            patch.object(auth_manager, "deserialize_user", return_value=BaseAuthManagerUserTest(name="test")),
+        ):
+            user = await auth_manager.get_user_from_token("token")
+        assert user.name == "test"
 
     @patch(
         "airflow.api_fastapi.auth.managers.base_auth_manager.BaseAuthManager._get_token_validator",

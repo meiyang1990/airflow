@@ -49,6 +49,12 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+def next_timestamp_version(previous: datetime.datetime | None) -> datetime.datetime:
+    """Advance a timestamp CAS version even with a frozen or regressing clock."""
+    now = datetime.datetime.now(tz=utc)
+    return max(now, previous + datetime.timedelta(microseconds=1)) if previous is not None else now
+
+
 def get_dialect_name(session: Session) -> str | None:
     """Safely get the name of the dialect associated with the given session."""
     if (bind := session.get_bind()) is None:

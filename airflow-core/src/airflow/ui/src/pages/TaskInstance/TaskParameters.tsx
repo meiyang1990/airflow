@@ -148,15 +148,25 @@ export const TaskParameters = () => {
             const component = query.data[key] ?? undefined;
 
             return (
-              <Box borderWidth="1px" key={key} p={3}>
-                <Heading mb={2} size="sm">
+              <Box as="details" borderWidth="1px" key={key} p={3}>
+                <Box as="summary" cursor="pointer" fontWeight="semibold">
                   {key === "dag_json" ? "DAG JSON 参数" : "算子 YAML 参数"}
-                </Heading>
+                </Box>
                 {component === undefined ? (
                   <Text>该任务实例尚未采集参数快照。</Text>
                 ) : (
                   <>
-                    <Text>{collectionStates[component.status]}</Text>
+                    <Text>
+                      {
+                        collectionStates[
+                          key === "operator_yaml" &&
+                          component.status === "pending" &&
+                          (component.files?.length ?? 0) > 0
+                            ? "captured"
+                            : component.status
+                        ]
+                      }
+                    </Text>
                     <Text fontSize="sm">
                       {component.source} · {component.collected_at}
                     </Text>
@@ -176,10 +186,6 @@ export const TaskParameters = () => {
                         ) : (
                           <Text>未提供</Text>
                         )}
-                        <Heading mt={3} size="xs">
-                          运行时有效配置
-                        </Heading>
-                        <ConfigurationText language="json" value={component.effective} />
                       </>
                     ) : (
                       (component.files ?? []).map((file) => (
@@ -192,10 +198,6 @@ export const TaskParameters = () => {
                             原始 YAML（已脱敏）
                           </Heading>
                           <ConfigurationText language="yaml" value={file.source_yaml} />
-                          <Heading mt={3} size="xs">
-                            运行时有效配置
-                          </Heading>
-                          <ConfigurationText language="yaml" value={file.effective} />
                         </details>
                       ))
                     )}
