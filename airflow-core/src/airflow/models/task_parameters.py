@@ -44,6 +44,10 @@ class ParameterSnapshotConflict(ValueError):
     """A captured parameter component cannot be replaced."""
 
 
+class ParameterSnapshotLimitExceeded(ValueError):
+    """Merged parameter fragments exceed the storage limits."""
+
+
 def sanitize_parameters(value: Any, *, name: str = "", depth: int = 0) -> Any:
     """Mask structured secrets, embedded YAML/JSON and credentials in URLs."""
     if depth > 30:
@@ -78,7 +82,7 @@ def sanitize_parameters(value: Any, *, name: str = "", depth: int = 0) -> Any:
             try:
                 loaded = yaml.safe_load(value)
                 if isinstance(loaded, (dict, list)):
-                    safe = sanitize_parameters(loaded, depth=depth + 1)
+                    safe = sanitize_parameters(loaded)
                     return (
                         yaml.safe_dump(safe, allow_unicode=True, sort_keys=False)
                         if name == "source_yaml"
@@ -146,6 +150,7 @@ def store_task_parameters(
         try_number=payload.try_number,
     )
     snapshot = session.scalar(select(TaskParameterSnapshot).filter_by(**identity).with_for_update())
+    changed = snapshot is None
     if snapshot is None:
         snapshot = TaskParameterSnapshot(**identity)
         session.add(snapshot)
@@ -170,25 +175,57 @@ def store_task_parameters(
                     "error": "Original execution snapshot is incomplete",
                 }
             snapshot.operator_yaml["fingerprint"] = parameter_fingerprint(snapshot.operator_yaml)
+            changed = True
     for key in ("dag_json", "operator_yaml"):
         component = getattr(parameters, key)
         if component is None:
             continue
+        previous = getattr(snapshot, key)
+        if previous is not None and key == "operator_yaml":
+            previous_files = {(f["source"], f["path"], f["scope"]): f for f in previous["files"]}
+            if (
+                component.status == "pending"
+                and component.files
+                and all((f.source, f.path, f.scope) in previous_files for f in component.files)
+            ):
+                continue
+            component = component.model_copy(
+                update={
+                    "files": [
+                        file
+                        for file in component.files
+                        if (file.source, file.path, file.scope) not in previous_files
+                    ]
+                }
+            )
         safe = sanitize_parameters(component.model_dump(mode="json"))
         for file in safe.get("files", []):
             file["fingerprint"] = parameter_fingerprint(file)
-        safe["fingerprint"] = parameter_fingerprint(safe)
-        previous = getattr(snapshot, key)
-        if previous is not None and previous["status"] in {"captured", "not_applicable"}:
-            if previous["fingerprint"] != safe["fingerprint"]:
-                raise ParameterSnapshotConflict("Captured parameter component differs")
-            continue
-        if previous and key == "operator_yaml":
+        if previous is not None and key == "operator_yaml":
             previous_files = {(f["source"], f["path"], f["scope"]): f for f in previous["files"]}
             incoming_files = {(f["source"], f["path"], f["scope"]): f for f in safe["files"]}
-            if any(incoming_files.get(identity) != file for identity, file in previous_files.items()):
-                raise ParameterSnapshotConflict("Previously captured YAML files differ or are missing")
+            if previous["status"] in {"captured", "not_applicable"}:
+                if any(identity not in previous_files for identity in incoming_files):
+                    raise ParameterSnapshotConflict("Cannot append to a completed YAML snapshot")
+                if safe["status"] == "pending":
+                    continue
+            for file_identity, file in incoming_files.items():
+                previous_files.setdefault(file_identity, file)
+            safe["files"] = list(previous_files.values())
+            if previous["status"] == "failed" and safe["status"] == "pending":
+                safe["status"] = "failed"
+                safe["error"] = previous["error"]
+                safe["source"] = previous["source"]
+        safe["fingerprint"] = parameter_fingerprint(safe)
+        if len(safe["files"]) > 20 or len(json.dumps(safe, ensure_ascii=False).encode()) > 1024 * 1024:
+            raise ParameterSnapshotLimitExceeded("Stored parameter component exceeds file or byte limits")
+        if previous is not None and previous["status"] in {"captured", "not_applicable"}:
+            if key == "dag_json" and previous["fingerprint"] != safe["fingerprint"]:
+                raise ParameterSnapshotConflict("Captured parameter component differs")
+            continue
         setattr(snapshot, key, safe)
-    snapshot.updated_at = timezone.utcnow()
-    session.flush()
+        changed = True
+    if changed:
+        snapshot.updated_at = timezone.utcnow()
+        session.flush()
     return snapshot

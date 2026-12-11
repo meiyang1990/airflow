@@ -68,6 +68,13 @@ class ParameterComponent(StrictBaseModel):
                     check_depth(child, depth + 1)
 
         check_depth(value)
+        if isinstance(self.submitted, str):
+            try:
+                submitted = json.loads(self.submitted)
+            except ValueError:
+                pass
+            else:
+                check_depth(submitted)
         seen_files = set()
         for file in self.files:
             identity = (file.source, file.path, file.scope)

@@ -18,10 +18,15 @@
 
 from __future__ import annotations
 
+import json
+from unittest import mock
+
 import pytest
+import yaml
 from pydantic import ValidationError
 from sqlalchemy import delete, select
 
+from airflow.api_fastapi.core_api.datamodels.task_parameters import ParameterComponent
 from airflow.api_fastapi.execution_api.datamodels.ray_dashboard import RayDashboardIngestionPayload
 from airflow.models.task_parameters import (
     ParameterSnapshotConflict,
@@ -107,8 +112,9 @@ def test_progressive_snapshot_attempt_isolation_and_cleanup(session, create_task
         component = {**component, "files": [file], "status": "captured"}
         original = write(1, component).operator_yaml
         assert write(1, {**component, "collected_at": "2026-12-10T01:00:00Z"}).operator_yaml == original
-        with pytest.raises(ParameterSnapshotConflict):
-            write(1, {**component, "files": [{**file, "effective": {"count": 5}}]})
+        assert (
+            write(1, {**component, "files": [{**file, "effective": {"count": 5}}]}).operator_yaml == original
+        )
         ti.try_number = 2
         write(2, {**component, "files": [{**file, "effective": {"count": 6}}]})
         session.commit()
@@ -161,6 +167,169 @@ def test_recovered_execution_copies_only_same_task_previous_yaml(session, create
         payload.parameter_snapshot.source_try_number = 2
         with pytest.raises(ParameterSnapshotConflict):
             store_task_parameters(task_instance=ti, payload=payload, session=session)
+    finally:
+        session.rollback()
+        clear_db_runs()
+
+
+@pytest.mark.parametrize("field", ["source_yaml", "submitted"])
+@pytest.mark.parametrize("depth", [28, 30, 31])
+def test_embedded_documents_share_validation_and_sanitization_depth(field, depth):
+    value = "leaf"
+    for _ in range(depth):
+        value = {"child": value}
+    component = {"status": "captured", "source": "runtime", "collected_at": "2026-12-10T00:00:00Z"}
+    if field == "source_yaml":
+        component["files"] = [
+            {
+                "path": "nested.yaml",
+                "source": "runtime",
+                "source_yaml": yaml.safe_dump(value),
+                "effective": {},
+            }
+        ]
+    else:
+        component["submitted"] = json.dumps(value)
+    if depth > 30:
+        with pytest.raises(ValidationError):
+            ParameterComponent.model_validate(component)
+    else:
+        parsed = ParameterComponent.model_validate(component)
+        sanitized = sanitize_parameters(parsed.model_dump(mode="json"))
+        assert "leaf" in str(sanitized)
+
+
+@pytest.mark.db_test
+def test_yaml_fragments_merge_without_overwriting_files(session, create_task_instance):
+    clear_db_runs()
+    try:
+        ti = create_task_instance(task_id="parameter_fragments", state=State.RUNNING)
+        ti.try_number = 1
+        identity = {
+            "dag_id": ti.dag_id,
+            "run_id": ti.run_id,
+            "task_id": ti.task_id,
+            "map_index": ti.map_index,
+        }
+
+        def write(files, status="pending"):
+            component = {
+                "status": status,
+                "source": "ray_runtime",
+                "collected_at": "2026-12-10T00:00:00Z",
+                "files": files,
+            }
+            payload = RayDashboardIngestionPayload.model_validate(
+                {"try_number": 1, "parameter_snapshot": {**identity, "operator_yaml": component}}
+            )
+            return store_task_parameters(task_instance=ti, payload=payload, session=session)
+
+        def file(path):
+            return {"path": path, "source": "package", "source_yaml": "count: 1", "effective": {"count": 1}}
+
+        first, second = file("first.yaml"), file("second.yaml")
+        write([first])
+        snapshot = write([second])
+        assert [entry["path"] for entry in snapshot.operator_yaml["files"]] == ["first.yaml", "second.yaml"]
+        original = write([], "captured").operator_yaml
+        assert write([first]).operator_yaml == original
+        assert write([], "captured").operator_yaml == original
+        assert write([{**first, "effective": {"count": 9}}]).operator_yaml == original
+        with pytest.raises(ParameterSnapshotConflict):
+            write([file("third.yaml")])
+    finally:
+        session.rollback()
+        clear_db_runs()
+
+
+@pytest.mark.db_test
+@pytest.mark.parametrize("status", ["pending", "captured", "failed"])
+def test_existing_yaml_returns_without_processing_or_writing(session, create_task_instance, status):
+    clear_db_runs()
+    try:
+        ti = create_task_instance(task_id="parameter_yaml_fast_return", state=State.RUNNING)
+        component = {
+            "status": status,
+            "source": "ray_runtime",
+            "collected_at": "2026-12-10T00:00:00Z",
+            "files": [
+                {"path": "config.yaml", "source": "package", "source_yaml": "count: 1", "effective": {}}
+            ],
+        }
+        payload = RayDashboardIngestionPayload.model_validate(
+            {
+                "try_number": ti.try_number,
+                "parameter_snapshot": {
+                    "dag_id": ti.dag_id,
+                    "run_id": ti.run_id,
+                    "task_id": ti.task_id,
+                    "map_index": ti.map_index,
+                    "operator_yaml": component,
+                },
+            }
+        )
+        stored = store_task_parameters(task_instance=ti, payload=payload, session=session)
+        original, collected_at = stored.operator_yaml, stored.updated_at
+        payload.parameter_snapshot.operator_yaml.status = "pending"
+        payload.parameter_snapshot.operator_yaml.files[0].source_yaml = "count: 999"
+        payload.parameter_snapshot.operator_yaml.files[0].effective = {"count": 999}
+        with (
+            session.no_autoflush,
+            mock.patch("airflow.models.task_parameters.sanitize_parameters", autospec=True) as sanitize,
+            mock.patch("airflow.models.task_parameters.parameter_fingerprint", autospec=True) as fingerprint,
+            mock.patch.object(session, "flush", autospec=True) as flush,
+        ):
+            duplicate = store_task_parameters(task_instance=ti, payload=payload, session=session)
+            sanitize.assert_not_called()
+            fingerprint.assert_not_called()
+            flush.assert_not_called()
+        assert duplicate.operator_yaml == original
+        assert duplicate.updated_at == collected_at
+        assert not session.is_modified(duplicate)
+    finally:
+        session.rollback()
+        clear_db_runs()
+
+
+@pytest.mark.db_test
+def test_rolled_back_first_upload_does_not_prevent_later_actor_write(session, create_task_instance):
+    clear_db_runs()
+    try:
+        ti = create_task_instance(task_id="parameter_yaml_retry", state=State.RUNNING)
+        session.flush()
+        identity = {
+            "dag_id": ti.dag_id,
+            "run_id": ti.run_id,
+            "task_id": ti.task_id,
+            "map_index": ti.map_index,
+        }
+        payload = RayDashboardIngestionPayload.model_validate(
+            {
+                "try_number": ti.try_number,
+                "parameter_snapshot": {
+                    **identity,
+                    "operator_yaml": {
+                        "status": "pending",
+                        "source": "ray_runtime",
+                        "collected_at": "2026-12-10T00:00:00Z",
+                        "files": [
+                            {
+                                "path": "config.yaml",
+                                "source": "package",
+                                "source_yaml": "count: 1",
+                                "effective": {},
+                            }
+                        ],
+                    },
+                },
+            }
+        )
+        first_upload = session.begin_nested()
+        store_task_parameters(task_instance=ti, payload=payload, session=session)
+        first_upload.rollback()
+        assert session.scalar(select(TaskParameterSnapshot).filter_by(**identity)) is None
+        saved = store_task_parameters(task_instance=ti, payload=payload, session=session)
+        assert saved.operator_yaml["files"][0]["path"] == "config.yaml"
     finally:
         session.rollback()
         clear_db_runs()

@@ -34,6 +34,10 @@ The producer SHALL capture the selected run's submitted `json_conf` with presenc
 - **WHEN** supported string or wrapped JSON is resolved with workflow values and existing overrides
 - **THEN** submitted input and the resulting effective JSON SHALL remain distinguishable without changing existing precedence
 
+#### Scenario: Numeric-looking command-line strings
+- **WHEN** final submission arguments include a timestamp or numeric identifier alongside explicit JSON options
+- **THEN** only explicit JSON options SHALL be decoded and the other argument values SHALL retain their original strings
+
 ### Requirement: Actual operator YAML capture
 The producer SHALL capture the YAML files actually consumed from the runtime `algo_operators` configuration package, including referenced configurations used by that execution. Each entry SHALL include source identity, path, capture time, sanitized source YAML, effective configuration after existing overrides and a content fingerprint. It SHALL reuse the execution's loaded content rather than independently reread files for display.
 
@@ -49,8 +53,24 @@ The producer SHALL capture the YAML files actually consumed from the runtime `al
 - **WHEN** a staged or chained workload loads multiple YAML configurations
 - **THEN** the snapshot SHALL identify each consumed configuration and its entry/reference order without collecting unrelated files
 
+#### Scenario: Actor fails after loading configuration
+- **WHEN** an Actor loads and overrides YAML and subsequently fails before returning a result
+- **THEN** YAML persistence SHALL already have been attempted before business execution and successfully persisted files SHALL remain readable for that attempt
+
+#### Scenario: Multiple Actors consume identical YAML
+- **WHEN** multiple Actors in one attempt directly upload YAML with the same source, path and scope
+- **THEN** the API SHALL persist the first successful upload and return success for subsequent Actor uploads without comparing content or fingerprints
+- **AND** duplicate processing SHALL skip sanitization, fingerprint computation, timestamp changes and database writes
+- **AND** the producer SHALL NOT create a dedicated upload Actor
+
+#### Scenario: Upload caller disappears or is rebuilt
+- **WHEN** a business Actor exits or is rebuilt
+- **THEN** successfully saved YAML SHALL remain in the database and subsequent Actors SHALL upload directly and receive success when the file already exists
+- **AND** failed or rolled-back first writes SHALL remain retryable without a false success marker
+- **AND** different stage scopes and task attempts SHALL retain separate capture identities
+
 ### Requirement: Immutable snapshots scoped to task attempts
-The system SHALL bind both components to `dag_id`, `run_id`, `task_id`, `map_index` and `try_number`. Successfully captured components SHALL be immutable. Identical retries of an upload SHALL be idempotent, differing content for a captured component SHALL be rejected, and an uncaptured component SHALL be allowed to complete independently.
+The system SHALL bind both components to `dag_id`, `run_id`, `task_id`, `map_index` and `try_number`. Successfully captured components SHALL be immutable. Identical retries of an upload SHALL be idempotent, differing captured JSON content SHALL be rejected, existing YAML file identities SHALL retain the first saved content without content comparison, and an uncaptured component SHALL be allowed to complete independently.
 
 #### Scenario: Retry and mapped task isolation
 - **WHEN** a task retries, is cleared and rerun, or another mapped task captures parameters
@@ -58,11 +78,17 @@ The system SHALL bind both components to `dag_id`, `run_id`, `task_id`, `map_ind
 
 #### Scenario: Duplicate and conflicting writes
 - **WHEN** concurrent uploads target the same component of the same attempt
-- **THEN** identical content SHALL resolve to one persisted component and conflicting content SHALL be rejected without modifying the winner
+- **THEN** the system SHALL serialize the writes and preserve the first saved content
+- **AND** conflicting captured JSON content SHALL be rejected while repeated Actor YAML file identities SHALL return success without content comparison
 
 #### Scenario: YAML arrives after JSON
 - **WHEN** JSON was already captured and the same attempt later captures its operator YAML
 - **THEN** the YAML component SHALL be added without modifying the captured JSON
+
+#### Scenario: Independently delivered YAML fragments
+- **WHEN** multiple Actors upload different consumed files for one pending attempt
+- **THEN** the system SHALL merge their immutable files and enforce the total file and byte limits after merging
+- **AND** a later terminal status SHALL preserve those files and late duplicate pending fragments SHALL NOT revert a terminal state
 
 ### Requirement: Snapshot ingestion preserves existing authentication boundaries
 The system SHALL accept bounded typed parameter components through the existing POST `/execution/task-instances/{task_instance_id}/ray-dashboard/ingest` contract, preserving deployment fixed-token authentication without a JWT secret. It SHALL validate the current task attempt and preserve compatibility with existing Dashboard and Progress payloads. Fixed-token access SHALL remain restricted to that POST path.
@@ -112,6 +138,15 @@ The system SHALL distinguish missing, pending, captured, failed and not-applicab
 #### Scenario: Telemetry upload fails
 - **WHEN** snapshot ingestion remains unavailable after bounded retries
 - **THEN** the producer SHALL log a sanitized capture error without changing existing workload success semantics and SHALL NOT claim capture succeeded
+
+#### Scenario: Slow ingestion during driver result handling
+- **WHEN** a parameter HTTP upload blocks or retries
+- **THEN** driver result handling SHALL continue without waiting for snapshot HTTP or additional snapshot RPCs and the final delivery wait SHALL be bounded
+
+#### Scenario: Embedded document depth
+- **WHEN** submitted JSON text or source YAML text is accepted within the 30-level document limit
+- **THEN** sanitization SHALL use the same document depth and SHALL NOT reject it because of the surrounding snapshot envelope
+- **AND** deeper documents SHALL fail request validation
 
 ### Requirement: Historical parameter lifecycle
 Snapshots SHALL survive task clear/retry and ordinary Ray metric retention, and SHALL be deleted with the owning task history or DagRun through its formal cleanup lifecycle. Existing attempts without trustworthy snapshots SHALL remain explicitly unavailable.

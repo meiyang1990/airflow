@@ -304,6 +304,198 @@ class TestRayDashboardIngestion:
             )
         assert response.status_code == 201, response.json()
 
+    @pytest.mark.parametrize("different_content", [False, True])
+    def test_actor_yaml_requests_return_existing_snapshot_without_processing(
+        self, client, exec_app, session, create_task_instance, different_content
+    ):
+        ti = create_task_instance(task_id="existing_actor_yaml", state=State.RUNNING)
+        session.commit()
+        _set_ray_dashboard_ingestion_token(exec_app, ti)
+        file = {
+            "path": "config.yaml",
+            "source": "package",
+            "source_yaml": "count: 1",
+            "effective": {"count": 1},
+        }
+        body = {
+            "try_number": ti.try_number,
+            "parameter_snapshot": {
+                "dag_id": ti.dag_id,
+                "run_id": ti.run_id,
+                "task_id": ti.task_id,
+                "map_index": ti.map_index,
+                "operator_yaml": {
+                    "status": "pending",
+                    "source": "ray_runtime",
+                    "collected_at": "2026-12-10T00:00:00Z",
+                    "files": [file],
+                },
+            },
+        }
+        url = f"/execution/task-instances/{ti.id}/ray-dashboard/ingest"
+        initial = client.post(url, json=body)
+        assert initial.status_code == 201, initial.json()
+        if different_content:
+            file.update(source_yaml="count: 999", effective={"count": 999}, fingerprint="0" * 64)
+        with (
+            mock.patch("airflow.models.task_parameters.sanitize_parameters", autospec=True) as sanitize,
+            mock.patch("airflow.models.task_parameters.parameter_fingerprint", autospec=True) as fingerprint,
+        ):
+            for _ in range(10):
+                duplicate = client.post(url, json=body)
+                assert duplicate.status_code == 201, duplicate.json()
+                assert duplicate.json() == initial.json()
+            sanitize.assert_not_called()
+            fingerprint.assert_not_called()
+        session.expire_all()
+        stored = session.scalar(
+            select(TaskParameterSnapshot).filter_by(
+                dag_id=ti.dag_id,
+                run_id=ti.run_id,
+                task_id=ti.task_id,
+                map_index=ti.map_index,
+                try_number=ti.try_number,
+            )
+        )
+        assert len(stored.operator_yaml["files"]) == 1
+        assert stored.operator_yaml["files"][0]["effective"] == {"count": 1}
+
+    def test_parameter_yaml_is_persisted_before_actor_result_and_survives_failure(
+        self, client, exec_app, session, create_task_instance
+    ):
+        ti = create_task_instance(task_id="pre_execution_parameters", state=State.RUNNING)
+        session.commit()
+        _set_ray_dashboard_ingestion_token(exec_app, ti)
+        identity = {
+            "dag_id": ti.dag_id,
+            "run_id": ti.run_id,
+            "task_id": ti.task_id,
+            "map_index": ti.map_index,
+        }
+        url = f"/execution/task-instances/{ti.id}/ray-dashboard/ingest"
+        for path in ("stage1.yaml", "stage2.yaml"):
+            component = {
+                "status": "pending",
+                "source": "ray_runtime",
+                "collected_at": "2026-12-10T00:00:00Z",
+                "files": [
+                    {"path": path, "source": "package", "source_yaml": "count: 1", "effective": {"count": 1}}
+                ],
+            }
+            response = client.post(
+                url,
+                json={
+                    "try_number": ti.try_number,
+                    "parameter_snapshot": {**identity, "operator_yaml": component},
+                },
+            )
+            assert response.status_code == 201, response.json()
+        # The driver reports failure without needing a live Actor or repeating its files.
+        terminal = {
+            "status": "failed",
+            "source": "ray_runtime",
+            "collected_at": "2026-12-10T00:00:01Z",
+            "files": [],
+            "error": "Actor exited",
+        }
+        response = client.post(
+            url,
+            json={"try_number": ti.try_number, "parameter_snapshot": {**identity, "operator_yaml": terminal}},
+        )
+        assert response.status_code == 201, response.json()
+        session.expire_all()
+        snapshot = session.scalar(select(TaskParameterSnapshot).filter_by(**identity))
+        assert snapshot.operator_yaml["status"] == "failed"
+        assert [file["path"] for file in snapshot.operator_yaml["files"]] == ["stage1.yaml", "stage2.yaml"]
+
+    def test_parameter_fragment_limits_and_late_delivery_preserve_failure(
+        self, client, exec_app, session, create_task_instance
+    ):
+        ti = create_task_instance(task_id="parameter_fragment_limits", state=State.RUNNING)
+        session.commit()
+        _set_ray_dashboard_ingestion_token(exec_app, ti)
+        identity = {
+            "dag_id": ti.dag_id,
+            "run_id": ti.run_id,
+            "task_id": ti.task_id,
+            "map_index": ti.map_index,
+        }
+        url = f"/execution/task-instances/{ti.id}/ray-dashboard/ingest"
+        files = [
+            {
+                "path": f"{index}.yaml",
+                "source": "package",
+                "source_yaml": "count: 1",
+                "effective": {"count": 1},
+            }
+            for index in range(21)
+        ]
+
+        def post(chunk, state="pending"):
+            component = {
+                "status": state,
+                "source": "ray_runtime",
+                "collected_at": "2026-12-10T00:00:00Z",
+                "files": chunk,
+                "error": "Actor exited" if state == "failed" else None,
+            }
+            return client.post(
+                url,
+                json={
+                    "try_number": ti.try_number,
+                    "parameter_snapshot": {**identity, "operator_yaml": component},
+                },
+            )
+
+        assert post(files[:20]).status_code == 201
+        rejected = post(files[20:])
+        assert rejected.status_code == 422, rejected.json()
+        assert post([], "failed").status_code == 201
+        assert post(files[:1]).status_code == 201
+        session.expire_all()
+        stored = session.scalar(select(TaskParameterSnapshot).filter_by(**identity)).operator_yaml
+        assert len(stored["files"]) == 20
+        assert stored["status"] == "failed"
+        assert stored["error"] == "Actor exited"
+
+    @pytest.mark.parametrize("field", ["source_yaml", "submitted"])
+    @pytest.mark.parametrize("depth", [28, 30, 31])
+    def test_parameter_embedded_document_depth(
+        self, client, exec_app, session, create_task_instance, field, depth
+    ):
+        ti = create_task_instance(task_id="parameter_document_depth", state=State.RUNNING)
+        session.commit()
+        _set_ray_dashboard_ingestion_token(exec_app, ti)
+        document = "leaf"
+        for _ in range(depth):
+            document = {"child": document}
+        component = {"status": "captured", "source": "runtime", "collected_at": "2026-12-10T00:00:00Z"}
+        if field == "source_yaml":
+            component["files"] = [
+                {
+                    "path": "nested.yaml",
+                    "source": "package",
+                    "source_yaml": json.dumps(document),
+                    "effective": {},
+                }
+            ]
+        else:
+            component["submitted"] = json.dumps(document)
+        response = client.post(
+            f"/execution/task-instances/{ti.id}/ray-dashboard/ingest",
+            json={
+                "try_number": ti.try_number,
+                "parameter_snapshot": {
+                    "dag_id": ti.dag_id,
+                    "run_id": ti.run_id,
+                    "task_id": ti.task_id,
+                    "map_index": ti.map_index,
+                    "operator_yaml" if field == "source_yaml" else "dag_json": component,
+                },
+            },
+        )
+        assert response.status_code == (422 if depth > 30 else 201), response.json()
+
     def test_metric_post_retries_do_not_duplicate_samples(self, client, session, create_task_instance):
         ti = create_task_instance(task_id="retry_ray_metrics", state=State.RUNNING)
         session.commit()

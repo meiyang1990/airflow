@@ -86,7 +86,11 @@ from airflow.models.ray_dashboard import (
     add_ray_dashboard_snapshot,
     upsert_ray_dashboard_task_instance,
 )
-from airflow.models.task_parameters import ParameterSnapshotConflict, store_task_parameters
+from airflow.models.task_parameters import (
+    ParameterSnapshotConflict,
+    ParameterSnapshotLimitExceeded,
+    store_task_parameters,
+)
 from airflow.models.taskinstance import TaskInstance as TI, _stop_remaining_tasks
 from airflow.models.taskinstancehistory import TaskInstanceHistory as TIH
 from airflow.models.taskreschedule import TaskReschedule
@@ -779,6 +783,8 @@ def ingest_ray_dashboard_snapshots(
             snapshot = store_task_parameters(task_instance=task_instance, payload=payload, session=session)
         except ParameterSnapshotConflict as error:
             raise HTTPException(status.HTTP_409_CONFLICT, str(error)) from error
+        except ParameterSnapshotLimitExceeded as error:
+            raise HTTPException(HTTP_422_UNPROCESSABLE_CONTENT, str(error)) from error
         if not payload.sections and not any(
             (payload.ray_job_id, payload.dashboard_url, payload.collector_status)
         ):

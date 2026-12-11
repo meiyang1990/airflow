@@ -46,3 +46,29 @@ Actor 完整套件有 3 项原有日志断言失败：`test_hydrate_lakehouse_he
 复用项目现有 JSON/YAML 语法高亮与主题；新增格式化、行号、限高滚动、长行换行和复制。有效算子配置按 YAML 序列化展示，字符串 JSON 支持解析缩进，无效文本仍可查看。快照存储与上报契约保持一致。
 
 补充验证：任务参数页 9 项测试通过（包括实际高亮样式、JSON 字符串及 YAML 展示），TypeScript 和变更文件 ESLint 通过。
+
+## 完整审查后的五项修复
+
+1. driver 结果处理不再调用快照 RPC 或同步重试 HTTP；上报使用单后台线程与有界合并队列，退出等待最多 5 秒。用阻塞 HTTP 的事件控制测试验证调用能立即返回，并覆盖异步失败。
+2. Actor 在实际加载、覆盖 YAML 后且业务执行前保存文件；服务端按文件身份合并，Actor 丢失或 driver 失败后保留已有内容。补充了迟到重复片段不回退失败状态、完成后拒绝新增文件和合并后总文件数限制的回归。YAML 文件的内容冲突校验已按后续要求取消，现行为首次保存后直接成功。
+3. staged effective 快照使用执行时相同的默认配置及 stage execution 覆盖。回归验证原文 num_cpus=1、实际 effective num_cpus=4，且不修改源文件或执行输入。
+4. 只解析显式 `*-json` 参数，时间戳、长数字任务 ID 及其他 CLI 参数保留字符串；补充相应类型回归。
+5. 嵌入 JSON/YAML 的验证与脱敏独立计算文档深度，覆盖 28/30 层合法和 31 层拒绝，避免因外层信封造成存储 500。
+
+本轮修复验证（均经 Breeze）：核心模型、固定 token ingestion 与公共读取 44 passed；PostgreSQL 16 模型 15 passed；MySQL 8.0 模型 15 passed；生产端相关套件 490 passed、88 subtests passed；Actor 定向回归 2 passed；driver 完整测试文件 196 passed、15 subtests passed。生产端测试使用与权威仓库一致的源码副本，未改动或弱化原有 3 项 Actor 日志失败用例。
+
+另补充 HTTP 层嵌入文档边界回归 6 passed：JSON/YAML 的 28/30 层返回 201，31 层返回 422。新模型与参数 datamodel 的 mypy 检查通过（2 source files）。变更 Python 的 ruff、两个仓库的 diff 检查和 OpenSpec 严格校验通过；临时测试副本已移出工作区。
+
+固定 token 的 POST 范围、当前尝试校验与无 JWT secret 的契约保持一致。此次未改变 API 字段或数据库结构，无需新增生成产物或迁移。未部署，真实 RayJob 验收仍保留为任务 6.6。
+
+## 各 Actor 直接上传与接口快速返回
+
+按用户确认的“所有 Actor 的 YAML 内容相同”契约，已移除专用协调 Actor、共享句柄、去重任务及其专属测试。各业务 Actor 在配置加载完成后、业务执行前直接通过固定 token HTTP 上传单文件；重建实例同样独立上传，不占用额外 Ray Actor。
+
+服务端按完整任务尝试和文件来源、路径、scope 检查是否已经保存。Actor 的 pending 上报命中既有文件后，直接返回已有结果，不做 YAML 内容或指纹比较，不重复脱敏、合并、更新时间或写库。首次事务失败/回滚后没有成功记录，下一 Actor 仍可保存；首次保存后的 Actor 退出不删除数据库快照。新增文件、不同尝试、driver 最终状态及 JSON 不可变校验继续独立处理。
+
+本轮 Breeze 回归：核心模型、`TestRayDashboardIngestion` 及公共读取共 56 passed；生产端参数采集、ingestion client、BasePipelineDAG、staged loader、RayJob recovery 共 490 passed、88 subtests passed；Actor 实际加载、执行前上传及重建后直接再次上传 3 passed；driver 完整套件 196 passed、15 subtests passed。
+
+新增模型回归覆盖 pending/captured/failed 三种既有状态；通过 mock 明确断言重复调用不触发脱敏、指纹计算、flush，且原始时间和内容不变。接口回归验证多次 HTTP 返回相同成功结果，即使请求内容/指纹不同也不做冲突校验或覆盖。另验证首次写入回滚后下一 Actor 可以保存。固定 token 无 JWT secret、Dashboard/Progress 和当前尝试校验用例保持并通过。
+
+PostgreSQL 16 与 MySQL 8.0 的模型测试分别 19 passed；模型及参数 datamodel 的 mypy 无错误（2 source files）。变更 Python 的 ruff、两个仓库的 diff 检查和 OpenSpec 严格校验通过。临时测试副本已移出工作区。未部署，任务 6.6 仍待真实业务验收。

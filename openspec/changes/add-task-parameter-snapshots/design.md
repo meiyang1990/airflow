@@ -30,7 +30,7 @@
 
 新增 `TaskParameterSnapshot`（名称可在实施时遵循项目命名规范），存储 `snapshot_id/schema_version`、任务身份、`try_number`、采集时间、组件状态、脱敏后内容及指纹。唯一键为 `(dag_id, run_id, task_id, map_index, try_number)`，保留任务实例 UUID 供 API 验证，但 UUID 不能代替 `try_number`。
 
-记录包含 `dag_json` 与 `operator_yaml` 两个组件。JSON 提交阶段先保存，YAML 运行时再补齐；每个成功组件只能首次写入。相同内容重传幂等，已成功组件收到不同内容返回冲突且不改变原数据；并发写入通过唯一约束和事务保证。失败或待采集状态可以升级为成功，不得覆盖已成功内容。指纹使用规范化、脱敏后内容计算，不包含变化的重传时间。
+记录包含 `dag_json` 与 `operator_yaml` 两个组件。JSON 提交阶段先保存，YAML 运行时再补齐。成功 JSON 组件收到不同内容返回冲突；YAML 按文件身份保留首次保存内容，后续 Actor 上报直接成功、不做内容比较。并发首次写入通过唯一约束、行锁和事务保证。失败或待采集状态可以升级为成功，不得覆盖已成功内容。指纹用于标识规范化、脱敏后的展示内容，不包含变化的重传时间。
 
 不复用可被刷新覆盖的 Dashboard section snapshot 或共享触发配置。参数记录不依赖 Dashboard 指标是否已产生；普通 Dashboard/Progress 上报也不得改写参数。
 
@@ -93,7 +93,12 @@ API 验证 task UUID、DagRun、task_id、map_index 与当前 `try_number` 一�
 
 - 实际定位：`airflow_dags/business/pipeline_driver/algo_operator_driver.py::load_staged_pipeline_stage_configs` 加载 staged 入口；`rayplatform/algo_operator_actor.py::_load_operator_chain_spec` 读取 chain YAML，`_load_export_params_for_operator_config` 还可能读取 companion export YAML，随后 `_apply_operator_param_overrides` 应用覆盖。采集复用这些消费点的读取结果，无需改动 `algo_operators`。
 - JSON 的 effective 明确保存最终提交的 entrypoint 和解析后的 runtime arguments，用于反映默认值、workflow 及日期宏处理后的执行输入；不再从当前可变配置推导有效值。
-- YAML 在 Actor 实际加载时冻结，经 driver 收到该 Actor 结果后汇总上报。每个 Actor/stage 只采集一次。运行期间组件为 pending；已提交文件仅可幂等追加、不可替换，结束后转 captured/failed，JSON 仍为首次成功写入即冻结。
+- YAML 在各 Actor 实际加载并完成覆盖后、开始业务执行前，直接使用固定 token HTTP 上传单文件片段；不创建专用协调 Actor，也不依赖 Actor 返回业务结果。driver 只接收小型采集状态，不再拉取 YAML 或在结果处理路径同步重试 HTTP。driver 自身采集的 staged 入口和最终状态使用单后台线程、有界合并队列上报，退出时最多等待 5 秒。
+- 用户保证所有 Actor 接收相同 YAML，因此服务端按完整任务尝试及文件来源、路径和 scope 判断是否已保存，不比较 YAML 内容或指纹。对已存在文件的 Actor pending 上报，直接返回已有快照，跳过重复脱敏、指纹计算、合并、更新时间和写库；保留第一次成功保存的内容。新文件仍可补齐并检查总限额，driver 的最终 captured/failed 状态照常处理。JSON 组件继续遵循既有不可变和冲突校验契约。
+- 首次写入沿用任务实例和快照行锁及事务保护；首次事务失败或回滚后不存在成功记录，下一 Actor 可以继续写入。Actor 失败或重建后独立上传，若先前已保存则直接成功，已保存内容继续留在数据库。单 Actor 内只缓存已成功上传的文件身份，失败仍允许再次尝试。HTTP 重试有界，不新增 Ray 资源或认证方式。
+- 运行期间 YAML 组件为 pending；服务端按来源、路径和 scope 合并各 Actor 的文件片段，同一文件不可替换，合并后仍执行总文件数和字节限额。结束后转 captured/failed，迟到的重复片段不回退最终状态；JSON 仍为首次成功写入即冻结。
+- staged 入口的 effective 配置使用与执行相同的默认值、YAML 和 runtime stage execution 覆盖顺序。最终 CLI 参数只有显式 `*-json` 参数解析为 JSON，时间戳和纯数字标识等其他参数保留字符串。
+- 嵌入的 JSON/YAML 文档独立计算最大 30 层深度，验证与脱敏使用一致起点；超限在请求验证阶段拒绝，避免合法文档在存储时变成 500。
 - 存储采用完整任务尝试复合主键，schema version 为载荷/响应版本，不额外引入未使用的 snapshot UUID。
 - 可恢复提交接管旧 RayJob 时，从 `Execution.plan(record)` 的冻结 entrypoint 捕获 effective JSON；通过同一 ingestion 路径携带 `source_try_number`，仅关联同一任务身份下的更早 YAML 快照，保留原始采集时间并标记来源。原快照未完成则转为明确的采集不完整状态，不重新读取当前 YAML；原尝试不存在可信快照时仍显示缺失。
 
