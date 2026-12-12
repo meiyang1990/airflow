@@ -22,7 +22,7 @@ from typing import Annotated, Literal, cast
 
 import structlog
 from fastapi import Depends, HTTPException, Query, status
-from sqlalchemy import or_, select
+from sqlalchemy import case, or_, select
 from sqlalchemy.orm import joinedload
 from sqlalchemy.sql.selectable import Select
 
@@ -75,6 +75,7 @@ from airflow.api_fastapi.core_api.datamodels.ray_dashboard import (
     RayDashboardAvailabilityResponse,
     RayDashboardMetricSampleCollectionResponse,
     RayDashboardSnapshotCollectionResponse,
+    RayDashboardSnapshotResponse,
 )
 from airflow.api_fastapi.core_api.datamodels.task_instance_ai_diagnosis import (
     TaskInstanceAIDiagnosisItem,
@@ -757,6 +758,10 @@ def get_ray_dashboard_snapshots(
     section: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
+    payload_sections: Annotated[
+        list[str] | None,
+        Query(description="Include payloads only for these sections; other rows contain metadata."),
+    ] = None,
 ) -> RayDashboardSnapshotCollectionResponse:
     """Get Ray Dashboard section snapshots for a task instance attempt."""
     dashboard = get_ray_dashboard_task_instance(
@@ -770,14 +775,46 @@ def get_ray_dashboard_snapshots(
     if dashboard is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Ray Dashboard data not found")
 
-    query = select(RayDashboardSnapshot).where(RayDashboardSnapshot.dashboard_id == dashboard.id)
+    model = RayDashboardSnapshot
+    filters = [model.dashboard_id == dashboard.id]
     if section is not None:
-        query = query.where(RayDashboardSnapshot.section == section)
-
-    total_entries = get_query_count(query, session=session)
-    snapshots = session.scalars(
-        query.order_by(RayDashboardSnapshot.collected_at.desc()).limit(limit).offset(offset)
-    ).all()
+        filters.append(model.section == section)
+    total_entries = get_query_count(select(model.id).where(*filters), session=session)
+    payload = (
+        model.payload
+        if payload_sections is None
+        else case((model.section.in_(payload_sections), model.payload), else_=None)
+    )
+    query = (
+        select(
+            model.id,
+            model.dashboard_id,
+            model.section,
+            model.source_status,
+            model.source_error,
+            payload.label("payload"),
+            model.collected_at,
+            model.created_at,
+        )
+        .where(*filters)
+        .order_by(model.collected_at.desc(), model.id.desc())
+        .limit(limit)
+        .offset(offset)
+        .execution_options(yield_per=1)
+    )
+    snapshots = []
+    # Account for the JSON envelope, separators, and complete rows (including source_error).
+    remaining = 4 * 1024 * 1024 - len(f'{{"snapshots":[],"total_entries":{total_entries}}}')
+    with session.execute(query) as result:
+        for row in result.mappings():
+            snapshot = RayDashboardSnapshotResponse.model_validate(row)
+            size = len(snapshot.model_dump_json().encode()) + bool(snapshots)
+            if size > remaining:
+                if not snapshots:
+                    raise HTTPException(413, "Snapshot exceeds the page byte limit")
+                break
+            snapshots.append(snapshot)
+            remaining -= size
     return RayDashboardSnapshotCollectionResponse(snapshots=snapshots, total_entries=total_entries)
 
 

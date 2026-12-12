@@ -1920,18 +1920,39 @@ export const RayDashboard = () => {
     refetch: refetchSnapshots,
   } = useQuery({
     enabled: availability !== undefined && tryNumber !== undefined,
-    queryFn: () =>
-      axios
-        .get<{ snapshots: Array<Snapshot>; total_entries: number }>(
+    queryFn: async () => {
+      const rows: Array<Snapshot> = [];
+      const payloadSections =
+        selectedSection === "overview"
+          ? ["cluster", "tasks", "jobs", "progress"]
+          : [...new Set([selectedSection, "cluster", "tasks"])];
+
+      // Keep the original 100-row history window for peak calculations across byte-limited pages.
+      while (rows.length < 100) {
+        // The next offset depends on how many rows fit the byte budget.
+        // eslint-disable-next-line no-await-in-loop
+        const { data } = await axios.get<{ snapshots: Array<Snapshot>; total_entries: number }>(
           `${OpenAPI.BASE}/api/v2/dags/${encodeURIComponent(dagId)}/dagRuns/${encodeURIComponent(
             runId,
           )}/taskInstances/${encodeURIComponent(taskId)}/${parsedMapIndex}/rayDashboard/snapshots`,
           {
-            params: { limit: 100, try_number: tryNumber },
+            params: {
+              limit: 100 - rows.length,
+              offset: rows.length,
+              payload_sections: payloadSections,
+              try_number: tryNumber,
+            },
+            paramsSerializer: { indexes: null },
           },
-        )
-        .then((response) => response.data),
-    queryKey: ["ray-dashboard-snapshots", dagId, runId, taskId, parsedMapIndex, tryNumber],
+        );
+
+        rows.push(...data.snapshots);
+        if (!data.snapshots.length || rows.length >= data.total_entries) {break;}
+      }
+
+      return { snapshots: rows };
+    },
+    queryKey: ["ray-dashboard-snapshots", dagId, runId, taskId, parsedMapIndex, tryNumber, selectedSection],
     ...MANUAL_REFRESH_QUERY_OPTIONS,
   });
 
@@ -1998,7 +2019,7 @@ export const RayDashboard = () => {
     [latestSnapshots],
   );
 
-  if (isLoadingAvailability || tryNumber === undefined) {
+  if (isLoadingAvailability || tryNumber === undefined || (isFetchingSnapshots && snapshots === undefined)) {
     return (
       <Flex alignItems="center" gap={2} p={2}>
         <Spinner size="sm" />

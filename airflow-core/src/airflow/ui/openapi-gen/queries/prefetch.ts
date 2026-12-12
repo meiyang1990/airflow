@@ -976,19 +976,21 @@ export const prefetchUseTaskInstanceServiceGetRayDashboardAvailability = (queryC
 * @param data.section
 * @param data.limit
 * @param data.offset
+* @param data.payloadSections Include payloads only for these sections; other rows contain metadata.
 * @returns RayDashboardSnapshotCollectionResponse Successful Response
 * @throws ApiError
 */
-export const prefetchUseTaskInstanceServiceGetRayDashboardSnapshots = (queryClient: QueryClient, { dagId, dagRunId, limit, mapIndex, offset, section, taskId, tryNumber }: {
+export const prefetchUseTaskInstanceServiceGetRayDashboardSnapshots = (queryClient: QueryClient, { dagId, dagRunId, limit, mapIndex, offset, payloadSections, section, taskId, tryNumber }: {
   dagId: string;
   dagRunId: string;
   limit?: number;
   mapIndex: number;
   offset?: number;
+  payloadSections?: string[];
   section?: string;
   taskId: string;
   tryNumber: number;
-}) => queryClient.prefetchQuery({ queryKey: Common.UseTaskInstanceServiceGetRayDashboardSnapshotsKeyFn({ dagId, dagRunId, limit, mapIndex, offset, section, taskId, tryNumber }), queryFn: () => TaskInstanceService.getRayDashboardSnapshots({ dagId, dagRunId, limit, mapIndex, offset, section, taskId, tryNumber }) });
+}) => queryClient.prefetchQuery({ queryKey: Common.UseTaskInstanceServiceGetRayDashboardSnapshotsKeyFn({ dagId, dagRunId, limit, mapIndex, offset, payloadSections, section, taskId, tryNumber }), queryFn: () => TaskInstanceService.getRayDashboardSnapshots({ dagId, dagRunId, limit, mapIndex, offset, payloadSections, section, taskId, tryNumber }) });
 /**
 * Get Ray Dashboard Actor Rankings
 * Get actor CPU and memory rankings for a Ray Dashboard task attempt.

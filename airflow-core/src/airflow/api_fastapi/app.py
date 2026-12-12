@@ -23,7 +23,7 @@ from functools import cache
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.routing import Mount
 
 from airflow.api_fastapi.common.dagbag import create_dag_bag
@@ -98,6 +98,10 @@ def create_app(apps: str = "all") -> FastAPI:
         docs_url="/docs" if conf.getboolean("api", "enable_swagger_ui") else None,
         redoc_url="/redoc" if conf.getboolean("api", "enable_swagger_ui") else None,
     )
+
+    @app.get("/livez", include_in_schema=False)
+    async def liveness() -> Response:
+        return Response(status_code=204)
 
     dag_bag = create_dag_bag()
 

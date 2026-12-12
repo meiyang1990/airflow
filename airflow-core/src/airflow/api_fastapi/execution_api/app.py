@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from contextlib import AsyncExitStack
 from functools import cached_property
@@ -43,6 +44,7 @@ from airflow.api_fastapi.execution_api.ray_dashboard_tokens import RAY_DASHBOARD
 if TYPE_CHECKING:
     import httpx
     from fastapi.routing import APIRoute
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 import structlog
 from structlog.contextvars import bind_contextvars
@@ -238,6 +240,62 @@ class CadwynWithOpenAPICustomization(Cadwyn):
         return openapi_schema
 
 
+# Allow a full batch of Dashboard sections plus parameter snapshots and metadata.
+RAY_REPORT_MAX_BYTES = 16 * 1024 * 1024
+_RAY_REPORT_PATH = re.compile(r"/task-instances/[^/]+/ray-dashboard(?:/(?:ingest|snapshots|metrics))?/?$")
+
+
+class RayReportBodyLimit:
+    """Bound Ray report bodies before passing them to JSON parsing or version conversion."""
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] != "http"
+            or scope["method"] not in {"POST", "PUT"}
+            or not _RAY_REPORT_PATH.search(scope["path"])
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        too_large = Response(status_code=413)
+        for key, value in scope["headers"]:
+            if key == b"content-length" and value.isdigit():
+                # Compare decimal bytes without converting an unbounded string to int.
+                size = value.lstrip(b"0")
+                maximum = str(RAY_REPORT_MAX_BYTES).encode()
+                if (len(size), size) > (len(maximum), maximum):
+                    await too_large(scope, receive, send)
+                    return
+
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            if len(body) + len(chunk) > RAY_REPORT_MAX_BYTES:
+                await too_large(scope, receive, send)
+                return
+            body.extend(chunk)
+            if not message.get("more_body", False):
+                break
+
+        buffered: Message | None = {"type": "http.request", "body": bytes(body)}
+        del body
+
+        async def replay() -> Message:
+            nonlocal buffered
+            if buffered is not None:
+                first, buffered = buffered, None
+                return first
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+
 def create_task_execution_api_app() -> FastAPI:
     """Create FastAPI app for task execution API."""
     from airflow.api_fastapi.execution_api.routes import execution_api_router
@@ -261,6 +319,7 @@ def create_task_execution_api_app() -> FastAPI:
     # Add correlation-id middleware for request tracing
     app.add_middleware(CorrelationIdMiddleware)
     app.add_middleware(JWTReissueMiddleware)
+    app.add_middleware(RayReportBodyLimit)
 
     app.generate_and_include_versioned_routers(execution_api_router)
 

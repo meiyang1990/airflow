@@ -3387,6 +3387,10 @@ export type GetRayDashboardSnapshotsData = {
     limit?: number;
     mapIndex: number;
     offset?: number;
+    /**
+     * Include payloads only for these sections; other rows contain metadata.
+     */
+    payloadSections?: Array<(string)> | null;
     section?: string | null;
     taskId: string;
     tryNumber: number;

@@ -6800,6 +6800,20 @@ paths:
           minimum: 0
           default: 0
           title: Offset
+      - name: payload_sections
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: array
+            items:
+              type: string
+          - type: 'null'
+          description: Include payloads only for these sections; other rows contain
+            metadata.
+          title: Payload Sections
+        description: Include payloads only for these sections; other rows contain
+          metadata.
       responses:
         '200':
           description: Successful Response

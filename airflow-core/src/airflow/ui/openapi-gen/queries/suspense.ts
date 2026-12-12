@@ -976,19 +976,21 @@ export const useTaskInstanceServiceGetRayDashboardAvailabilitySuspense = <TData 
 * @param data.section
 * @param data.limit
 * @param data.offset
+* @param data.payloadSections Include payloads only for these sections; other rows contain metadata.
 * @returns RayDashboardSnapshotCollectionResponse Successful Response
 * @throws ApiError
 */
-export const useTaskInstanceServiceGetRayDashboardSnapshotsSuspense = <TData = Common.TaskInstanceServiceGetRayDashboardSnapshotsDefaultResponse, TError = unknown, TQueryKey extends Array<unknown> = unknown[]>({ dagId, dagRunId, limit, mapIndex, offset, section, taskId, tryNumber }: {
+export const useTaskInstanceServiceGetRayDashboardSnapshotsSuspense = <TData = Common.TaskInstanceServiceGetRayDashboardSnapshotsDefaultResponse, TError = unknown, TQueryKey extends Array<unknown> = unknown[]>({ dagId, dagRunId, limit, mapIndex, offset, payloadSections, section, taskId, tryNumber }: {
   dagId: string;
   dagRunId: string;
   limit?: number;
   mapIndex: number;
   offset?: number;
+  payloadSections?: string[];
   section?: string;
   taskId: string;
   tryNumber: number;
-}, queryKey?: TQueryKey, options?: Omit<UseQueryOptions<TData, TError>, "queryKey" | "queryFn">) => useSuspenseQuery<TData, TError>({ queryKey: Common.UseTaskInstanceServiceGetRayDashboardSnapshotsKeyFn({ dagId, dagRunId, limit, mapIndex, offset, section, taskId, tryNumber }, queryKey), queryFn: () => TaskInstanceService.getRayDashboardSnapshots({ dagId, dagRunId, limit, mapIndex, offset, section, taskId, tryNumber }) as TData, ...options });
+}, queryKey?: TQueryKey, options?: Omit<UseQueryOptions<TData, TError>, "queryKey" | "queryFn">) => useSuspenseQuery<TData, TError>({ queryKey: Common.UseTaskInstanceServiceGetRayDashboardSnapshotsKeyFn({ dagId, dagRunId, limit, mapIndex, offset, payloadSections, section, taskId, tryNumber }, queryKey), queryFn: () => TaskInstanceService.getRayDashboardSnapshots({ dagId, dagRunId, limit, mapIndex, offset, payloadSections, section, taskId, tryNumber }) as TData, ...options });
 /**
 * Get Ray Dashboard Actor Rankings
 * Get actor CPU and memory rankings for a Ray Dashboard task attempt.

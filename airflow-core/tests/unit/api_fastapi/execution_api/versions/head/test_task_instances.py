@@ -17,15 +17,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import socket
 import time
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from unittest import mock
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 import uuid6
+import uvicorn
 from fastapi import Request
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace import TracerProvider
@@ -40,8 +44,9 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from airflow._shared.observability.traces import OverrideableRandomIdGenerator
 from airflow._shared.timezones import timezone
+from airflow.api_fastapi.app import create_app
 from airflow.api_fastapi.auth.tokens import JWTValidator
-from airflow.api_fastapi.execution_api import ray_dashboard_session
+from airflow.api_fastapi.execution_api import app as execution_api_app, ray_dashboard_session
 from airflow.api_fastapi.execution_api.app import lifespan
 from airflow.api_fastapi.execution_api.datamodels.ray_dashboard import RayDashboardIngestionPayload
 from airflow.api_fastapi.execution_api.datamodels.token import TIToken
@@ -190,6 +195,80 @@ def fixed_dashboard_token():
 
 
 class TestRayDashboardIngestion:
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_ray_report_limit_precedes_json_parsing(self, client, monkeypatch, streaming):
+        monkeypatch.setattr(execution_api_app, "RAY_REPORT_MAX_BYTES", 32)
+        url = f"/execution/task-instances/{uuid4()}/ray-dashboard/ingest"
+        headers = {"Content-Type": "application/json"}
+        # Invalid JSON distinguishes a parser response from an early size rejection.
+        for size, expected in ((32, 422), (33, 413)):
+            chunks = [b"x" * 16, b"x" * (size - 16)]
+            content = iter(chunks) if streaming else b"".join(chunks)
+            assert client.post(url, content=content, headers=headers).status_code == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures("fixed_dashboard_token")
+    async def test_liveness_during_actor_reports(self, session, create_task_instance):
+        ti = create_task_instance(task_id="actor_probe", state=State.RUNNING)
+        session.commit()
+        url = f"/execution/task-instances/{ti.id}/ray-dashboard/ingest"
+        payload = {
+            "try_number": ti.try_number,
+            "parameter_snapshot": {
+                "dag_id": ti.dag_id,
+                "run_id": ti.run_id,
+                "task_id": ti.task_id,
+                "map_index": ti.map_index,
+                "operator_yaml": {
+                    "status": "pending",
+                    "source": "ray_runtime",
+                    "files": [],
+                    "collected_at": "2026-12-11T00:00:00Z",
+                },
+            },
+        }
+        # Real HTTP connections share one server event loop, as in one production worker.
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            server = uvicorn.Server(uvicorn.Config(create_app(), access_log=False))
+            serving = asyncio.create_task(server.serve(sockets=[sock]))
+            try:
+                async with asyncio.timeout(30):
+                    while not server.started:
+                        await asyncio.sleep(0.01)
+                base = f"http://127.0.0.1:{sock.getsockname()[1]}"
+                async with httpx.AsyncClient(base_url=base, timeout=10, trust_env=False) as http:
+
+                    async def actor():
+                        return [
+                            (
+                                await http.post(
+                                    url, json=payload, headers={"Authorization": "Bearer fixed-test-token"}
+                                )
+                            ).status_code
+                            for _ in range(4)
+                        ]
+
+                    reports = asyncio.gather(*(actor() for _ in range(32)))
+                    probes = []
+                    while not reports.done():
+                        start = time.monotonic()
+                        response = await http.get("/livez", timeout=5)
+                        probes.append(time.monotonic() - start)
+                        assert response.status_code == 204
+                        await asyncio.sleep(0.02)
+                    codes = [code for actor_codes in await reports for code in actor_codes]
+                    assert set(codes) == {201, 503}
+                    assert len(probes) >= 2
+                    assert max(probes) < 5
+                    print(
+                        f"actor reports: {codes.count(201)} accepted, {codes.count(503)} busy; "
+                        f"probes: {len(probes)}, max {max(probes):.3f}s"
+                    )
+            finally:
+                server.should_exit = True
+                await serving
+
     def teardown_method(self):
         clear_db_runs()
 
@@ -232,28 +311,48 @@ class TestRayDashboardIngestion:
             holder.rollback()
         assert client.post(url + "/ingest", json=body, headers=headers).status_code == 201
 
+    @pytest.mark.usefixtures("fixed_dashboard_token", "_use_real_jwt_bearer")
+    @pytest.mark.parametrize("api_version", ["2026-12-10", "2026-12-11"])
+    @pytest.mark.parametrize("yaml_status", [None, "pending", "captured", "failed"])
     def test_admission_rejects_before_opening_a_database_session(
-        self, client, exec_app, session, create_task_instance
+        self, client, exec_app, session, create_task_instance, api_version, yaml_status
     ):
         ti = create_task_instance(task_id="ingestion_admission", state=State.RUNNING)
         session.commit()
-        _set_ray_dashboard_ingestion_token(exec_app, ti)
         url = f"/execution/task-instances/{ti.id}/ray-dashboard/ingest"
         body = {"try_number": ti.try_number, "sections": []}
+        headers = {"Airflow-API-Version": api_version, "Authorization": "Bearer fixed-test-token"}
+        if yaml_status is not None:
+            body["parameter_snapshot"] = {
+                "dag_id": ti.dag_id,
+                "run_id": ti.run_id,
+                "task_id": ti.task_id,
+                "map_index": ti.map_index,
+                "operator_yaml": {
+                    "status": yaml_status,
+                    "source": "ray_runtime",
+                    "collected_at": "2026-12-11T00:00:00Z",
+                    "files": [],
+                },
+            }
         slots = ray_dashboard_session._write_slots
         assert slots.acquire(blocking=False)
         assert slots.acquire(blocking=False)
         try:
-            with mock.patch.object(ray_dashboard_session, "_create_dashboard_session") as create_session:
-                assert client.post(url, json=body).status_code == 503
+            with mock.patch.object(
+                ray_dashboard_session, "_create_dashboard_session", autospec=True
+            ) as create_session:
+                response = client.post(url, json=body, headers=headers)
+                assert response.status_code == 503, response.json()
+                assert response.headers["Retry-After"] == "1"
             create_session.assert_not_called()
         finally:
             slots.release()
             slots.release()
-        assert client.post(url, json=body).status_code == 201
+        assert client.post(url, json=body, headers=headers).status_code == 201
 
     @pytest.mark.parametrize("status", ["pending", "captured", "failed"])
-    def test_complete_yaml_accepts_later_actors_without_write_admission(
+    def test_complete_yaml_is_idempotent_and_obeys_admission(
         self, client, exec_app, session, create_task_instance, status
     ):
         ti = create_task_instance(task_id="shared_yaml_actor", state=State.RUNNING)
@@ -290,17 +389,23 @@ class TestRayDashboardIngestion:
         assert slots.acquire(blocking=False)
         assert slots.acquire(blocking=False)
         try:
-            with mock.patch("airflow.models.task_parameters.sanitize_parameters", autospec=True) as sanitize:
+            with mock.patch.object(
+                ray_dashboard_session, "_create_dashboard_session", autospec=True
+            ) as create_session:
                 response = client.post(url, json=body)
-                assert response.status_code == 201, response.json()
-                sanitize.assert_not_called()
-            # A completed snapshot must still enforce the current attempt and identity.
-            assert client.post(url, json={**body, "try_number": ti.try_number + 1}).status_code == 403
-            body["parameter_snapshot"]["task_id"] = "other-task"
-            assert client.post(url, json=body).status_code == 503
+                assert response.status_code == 503, response.json()
+                assert response.headers["Retry-After"] == "1"
+                create_session.assert_not_called()
         finally:
             slots.release()
             slots.release()
+        with mock.patch("airflow.models.task_parameters.sanitize_parameters", autospec=True) as sanitize:
+            response = client.post(url, json=body)
+            assert response.status_code == 201, response.json()
+            sanitize.assert_not_called()
+        # A completed snapshot must still enforce the current attempt and identity.
+        assert client.post(url, json={**body, "try_number": ti.try_number + 1}).status_code == 403
+        body["parameter_snapshot"]["task_id"] = "other-task"
         assert client.post(url, json=body).status_code == 403
         session.expire_all()
         assert stored.operator_yaml == original

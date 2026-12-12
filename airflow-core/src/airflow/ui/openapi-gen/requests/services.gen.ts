@@ -2438,6 +2438,7 @@ export class TaskInstanceService {
      * @param data.section
      * @param data.limit
      * @param data.offset
+     * @param data.payloadSections Include payloads only for these sections; other rows contain metadata.
      * @returns RayDashboardSnapshotCollectionResponse Successful Response
      * @throws ApiError
      */
@@ -2455,7 +2456,8 @@ export class TaskInstanceService {
                 try_number: data.tryNumber,
                 section: data.section,
                 limit: data.limit,
-                offset: data.offset
+                offset: data.offset,
+                payload_sections: data.payloadSections
             },
             errors: {
                 401: 'Unauthorized',

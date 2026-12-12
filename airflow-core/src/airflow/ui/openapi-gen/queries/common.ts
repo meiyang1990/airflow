@@ -513,16 +513,17 @@ export const UseTaskInstanceServiceGetRayDashboardAvailabilityKeyFn = ({ dagId, 
 export type TaskInstanceServiceGetRayDashboardSnapshotsDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getRayDashboardSnapshots>>;
 export type TaskInstanceServiceGetRayDashboardSnapshotsQueryResult<TData = TaskInstanceServiceGetRayDashboardSnapshotsDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
 export const useTaskInstanceServiceGetRayDashboardSnapshotsKey = "TaskInstanceServiceGetRayDashboardSnapshots";
-export const UseTaskInstanceServiceGetRayDashboardSnapshotsKeyFn = ({ dagId, dagRunId, limit, mapIndex, offset, section, taskId, tryNumber }: {
+export const UseTaskInstanceServiceGetRayDashboardSnapshotsKeyFn = ({ dagId, dagRunId, limit, mapIndex, offset, payloadSections, section, taskId, tryNumber }: {
   dagId: string;
   dagRunId: string;
   limit?: number;
   mapIndex: number;
   offset?: number;
+  payloadSections?: string[];
   section?: string;
   taskId: string;
   tryNumber: number;
-}, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetRayDashboardSnapshotsKey, ...(queryKey ?? [{ dagId, dagRunId, limit, mapIndex, offset, section, taskId, tryNumber }])];
+}, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetRayDashboardSnapshotsKey, ...(queryKey ?? [{ dagId, dagRunId, limit, mapIndex, offset, payloadSections, section, taskId, tryNumber }])];
 export type TaskInstanceServiceGetRayDashboardActorRankingsDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getRayDashboardActorRankings>>;
 export type TaskInstanceServiceGetRayDashboardActorRankingsQueryResult<TData = TaskInstanceServiceGetRayDashboardActorRankingsDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
 export const useTaskInstanceServiceGetRayDashboardActorRankingsKey = "TaskInstanceServiceGetRayDashboardActorRankings";

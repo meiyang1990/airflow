@@ -30,13 +30,11 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
 from airflow import settings
-from airflow.api_fastapi.execution_api.datamodels.ray_dashboard import RayDashboardIngestionPayload
-from airflow.models.task_parameters import TaskParameterSnapshot
 from airflow.models.taskinstance import TaskInstance
 from airflow.utils.sqlalchemy import is_lock_not_available_error
 
-# Reject excess telemetry before checking out a DB connection. Unlike a waiter
-# queue, this reserves the rest of the normal API pool for control-plane work.
+# Bound all telemetry reads and writes before checking out a DB connection,
+# including duplicate parameter snapshots, to reserve control-plane capacity.
 _write_slots = BoundedSemaphore(2)
 
 
@@ -127,40 +125,3 @@ def _validate_attempt(*, session: Session) -> None:
         current = session.scalar(select(TaskInstance.try_number).where(TaskInstance.id == task_instance_id))
         if current != try_number:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Task instance attempt changed during ingestion")
-
-
-def _get_ray_dashboard_ingestion_session(
-    payload: RayDashboardIngestionPayload,
-) -> Generator[Session, None, None]:
-    parameters = payload.parameter_snapshot
-    if (
-        parameters is not None
-        and parameters.operator_yaml is not None
-        and parameters.dag_json is None
-        and not payload.sections
-        and not any((payload.ray_job_id, payload.dashboard_url, payload.collector_status))
-    ):
-        # A completed shared YAML snapshot needs only a read. Duplicate actors
-        # must not compete with telemetry writers for admission slots.
-        with _create_dashboard_session() as session:
-            stored = session.scalar(
-                select(TaskParameterSnapshot).filter_by(
-                    dag_id=parameters.dag_id,
-                    run_id=parameters.run_id,
-                    task_id=parameters.task_id,
-                    map_index=parameters.map_index,
-                )
-            )
-            if stored is not None and (stored.operator_yaml or {}).get("status") in {
-                "captured",
-                "not_applicable",
-            }:
-                yield session
-                _validate_attempt(session=session)
-                return
-    yield from _get_ray_dashboard_session()
-
-
-RayDashboardIngestionSessionDep = Annotated[
-    Session, Depends(_get_ray_dashboard_ingestion_session, scope="function")
-]

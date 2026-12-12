@@ -6050,6 +6050,35 @@ class TestRayDashboardMetricSamples:
             session=session,
         )
 
+    def test_snapshot_pages_bound_bytes_and_project_selected_payloads(
+        self, test_client, session, create_task_instance
+    ):
+        ti = create_task_instance(task_id="snapshot_page", state=State.RUNNING)
+        dashboard = self._create_dashboard(session, ti)
+        for index in range(5):
+            add_ray_dashboard_snapshot(
+                dashboard=dashboard,
+                section="jobs" if index == 0 else "tasks",
+                payload={"data": "a" * 1000000},
+                source_status="ok",
+                collected_at=pendulum.datetime(2026, 12, 11, 0, index, tz="UTC"),
+                session=session,
+            )
+        session.commit()
+        url = self._metrics_url(ti).replace("/metrics?", "/snapshots?")
+        first = test_client.get(url)
+        assert first.status_code == 200, first.text[:300]
+        assert len(first.content) <= 4 * 1024 * 1024
+        page = first.json()
+        assert page["total_entries"] == 5
+        assert len(page["snapshots"]) == 4
+        last = test_client.get(url + "&offset=4").json()["snapshots"]
+        assert [row["section"] for row in last] == ["jobs"]
+        summary = test_client.get(url + "&payload_sections=jobs").json()["snapshots"]
+        assert [row["id"] for row in summary] == [row["id"] for row in page["snapshots"] + last]
+        assert all(row["payload"] is None for row in summary[:-1])
+        assert summary[-1]["payload"] == last[0]["payload"]
+
     def test_metric_samples_filter_by_metric_node_type_and_pod_ip(
         self, test_client, session, create_task_instance
     ):

@@ -83,6 +83,7 @@ const defaultActorRecords = [
 let currentActorRecords = defaultActorRecords;
 let currentProgressPayload: Record<string, unknown> | undefined;
 let currentDashboardStatus = "running";
+let snapshotPageSize = 100;
 
 vi.mock("axios");
 vi.mock("openapi/queries");
@@ -102,6 +103,7 @@ vi.mock("react-router-dom", async () => {
 describe("RayDashboard", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    snapshotPageSize = 100;
     currentActorRecords = defaultActorRecords;
     currentDashboardStatus = "running";
     currentProgressPayload = undefined;
@@ -148,112 +150,121 @@ describe("RayDashboard", () => {
       }
 
       if (url.endsWith("/rayDashboard/snapshots")) {
+        const snapshots = [
+          ...(currentProgressPayload === undefined
+            ? []
+            : [
+                {
+                  collected_at: "2026-09-18T09:00:00Z",
+                  id: "progress-snapshot-id",
+                  payload: currentProgressPayload,
+                  section: "progress",
+                  source_status: "ok",
+                },
+              ]),
+          {
+            collected_at: "2026-09-18T09:00:00Z",
+            id: "snapshot-id",
+            payload: {},
+            section: "overview",
+            source_status: "ok",
+          },
+          {
+            collected_at: "2026-09-18T09:00:00Z",
+            id: "peak-tasks-snapshot-id",
+            payload: {
+              tasks: [
+                {
+                  name: "TrainShard.map_batches",
+                  state: "RUNNING",
+                  task_id: "task-1",
+                },
+                {
+                  name: "ValidateBatch",
+                  state: "FAILED",
+                  task_id: "task-2",
+                },
+                {
+                  name: "LoadBatch",
+                  state: "FINISHED",
+                  task_id: "task-3",
+                },
+              ],
+            },
+            section: "tasks",
+            source_status: "ok",
+          },
+          {
+            collected_at: "2026-09-18T09:01:00Z",
+            id: "tasks-snapshot-id",
+            payload: {
+              tasks: [
+                {
+                  name: "TrainShard.map_batches",
+                  state: "RUNNING",
+                  task_id: "task-1",
+                },
+                {
+                  name: "ValidateBatch",
+                  state: "FAILED",
+                  task_id: "task-2",
+                },
+              ],
+            },
+            section: "tasks",
+            source_status: "ok",
+          },
+          {
+            collected_at: "2026-09-18T09:00:00Z",
+            id: "actors-snapshot-id",
+            payload: {
+              records: currentActorRecords,
+            },
+            section: "actors",
+            source_status: "ok",
+          },
+          {
+            collected_at: "2026-09-18T09:00:00Z",
+            id: "cluster-snapshot-id",
+            payload: {
+              records: [
+                {
+                  CPU: 42,
+                  id: "cluster_resources",
+                  memory: 124_554_051_584,
+                  "node:192.168.64.3": 1,
+                  "node:192.168.65.44": 1,
+                  "node:192.168.66.7": 1,
+                  object_store_memory: 37_251_599_153,
+                  [String("node:__internal_head__")]: 1,
+                },
+                {
+                  CPU: 40,
+                  id: "available_resources",
+                  memory: 120_000_000_000,
+                  "node:192.168.64.3": 1,
+                  "node:192.168.65.44": 1,
+                  "node:192.168.66.7": 1,
+                  object_store_memory: 37_000_000_000,
+                },
+              ],
+            },
+            section: "cluster",
+            source_status: "ok",
+          },
+        ];
+        const offset = Number(config?.params?.offset ?? 0);
+        const sections = config?.params?.payload_sections as Array<string> | undefined;
+        const page = [];
+
+        for (const row of snapshots.slice(offset, offset + snapshotPageSize)) {
+          page.push(sections?.includes(row.section) ? row : { ...row, payload: undefined });
+        }
+
         return Promise.resolve({
           data: {
-            snapshots: [
-              ...(currentProgressPayload === undefined
-                ? []
-                : [
-                    {
-                      collected_at: "2026-09-18T09:00:00Z",
-                      id: "progress-snapshot-id",
-                      payload: currentProgressPayload,
-                      section: "progress",
-                      source_status: "ok",
-                    },
-                  ]),
-              {
-                collected_at: "2026-09-18T09:00:00Z",
-                id: "snapshot-id",
-                payload: {},
-                section: "overview",
-                source_status: "ok",
-              },
-              {
-                collected_at: "2026-09-18T09:00:00Z",
-                id: "peak-tasks-snapshot-id",
-                payload: {
-                  tasks: [
-                    {
-                      name: "TrainShard.map_batches",
-                      state: "RUNNING",
-                      task_id: "task-1",
-                    },
-                    {
-                      name: "ValidateBatch",
-                      state: "FAILED",
-                      task_id: "task-2",
-                    },
-                    {
-                      name: "LoadBatch",
-                      state: "FINISHED",
-                      task_id: "task-3",
-                    },
-                  ],
-                },
-                section: "tasks",
-                source_status: "ok",
-              },
-              {
-                collected_at: "2026-09-18T09:01:00Z",
-                id: "tasks-snapshot-id",
-                payload: {
-                  tasks: [
-                    {
-                      name: "TrainShard.map_batches",
-                      state: "RUNNING",
-                      task_id: "task-1",
-                    },
-                    {
-                      name: "ValidateBatch",
-                      state: "FAILED",
-                      task_id: "task-2",
-                    },
-                  ],
-                },
-                section: "tasks",
-                source_status: "ok",
-              },
-              {
-                collected_at: "2026-09-18T09:00:00Z",
-                id: "actors-snapshot-id",
-                payload: {
-                  records: currentActorRecords,
-                },
-                section: "actors",
-                source_status: "ok",
-              },
-              {
-                collected_at: "2026-09-18T09:00:00Z",
-                id: "cluster-snapshot-id",
-                payload: {
-                  records: [
-                    {
-                      CPU: 42,
-                      id: "cluster_resources",
-                      memory: 124_554_051_584,
-                      "node:192.168.64.3": 1,
-                      "node:192.168.65.44": 1,
-                      "node:192.168.66.7": 1,
-                      object_store_memory: 37_251_599_153,
-                      [String("node:__internal_head__")]: 1,
-                    },
-                    {
-                      CPU: 40,
-                      id: "available_resources",
-                      memory: 120_000_000_000,
-                      "node:192.168.64.3": 1,
-                      "node:192.168.65.44": 1,
-                      "node:192.168.66.7": 1,
-                      object_store_memory: 37_000_000_000,
-                    },
-                  ],
-                },
-                section: "cluster",
-                source_status: "ok",
-              },
-            ],
-            total_entries: 1,
+            snapshots: page,
+            total_entries: snapshots.length,
           },
         });
       }
@@ -655,7 +666,8 @@ describe("RayDashboard", () => {
     );
   });
 
-  it("renders task and metric indicators from Ray dashboard data", async () => {
+  it("renders task and metric indicators across snapshot pages", async () => {
+    snapshotPageSize = 2;
     render(
       <Wrapper>
         <RayDashboard />
@@ -700,7 +712,7 @@ describe("RayDashboard", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Tasks/u }));
 
     expect(await screen.findByText("Total tasks")).toBeInTheDocument();
-    expect(screen.getByText("TrainShard.map_batches")).toBeInTheDocument();
+    expect(await screen.findByText("TrainShard.map_batches")).toBeInTheDocument();
     expect(screen.getByText("ValidateBatch")).toBeInTheDocument();
     expect(screen.getAllByText("FAILED").length).toBeGreaterThan(0);
 
