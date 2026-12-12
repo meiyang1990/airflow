@@ -27,7 +27,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, RootModel
 
-API_VERSION: Final[str] = "2026-12-11"
+API_VERSION: Final[str] = "2026-12-12"
 
 
 class AssetAliasReferenceAssetEventDagRun(BaseModel):
@@ -202,6 +202,7 @@ class ParameterFile(BaseModel):
     fingerprint: Annotated[str | None, Field(max_length=64, title="Fingerprint")] = ""
     source_yaml: Annotated[str, Field(title="Source Yaml")]
     effective: Annotated[dict[str, JsonValue], Field(title="Effective")]
+    effective_yaml: Annotated[str | None, Field(title="Effective Yaml")] = None
 
 
 class SourceTryNumber(RootModel[int]):

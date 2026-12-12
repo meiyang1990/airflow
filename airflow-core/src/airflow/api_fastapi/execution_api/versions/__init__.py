@@ -41,9 +41,11 @@ from airflow.api_fastapi.execution_api.versions.v2026_04_06 import (
 from airflow.api_fastapi.execution_api.versions.v2026_12_08 import AddTaskExecutionStateEndpoint
 from airflow.api_fastapi.execution_api.versions.v2026_12_10 import AddTaskParameterSnapshots
 from airflow.api_fastapi.execution_api.versions.v2026_12_11 import BindTaskParametersToInstances
+from airflow.api_fastapi.execution_api.versions.v2026_12_12 import AddEffectiveParameterYaml
 
 bundle = VersionBundle(
     HeadVersion(),
+    Version("2026-12-12", AddEffectiveParameterYaml),
     Version("2026-12-11", BindTaskParametersToInstances),
     Version("2026-12-10", AddTaskParameterSnapshots),
     Version("2026-12-08", AddTaskExecutionStateEndpoint),

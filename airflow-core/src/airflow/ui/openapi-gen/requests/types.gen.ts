@@ -1181,6 +1181,7 @@ export type ParameterFile = {
     effective: {
         [key: string]: JsonValue;
     };
+    effective_yaml?: string | null;
 };
 
 /**

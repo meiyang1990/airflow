@@ -1000,7 +1000,7 @@ class TestRayDashboardIngestion:
         assert stored["status"] == "failed"
         assert stored["error"] == "Actor exited"
 
-    @pytest.mark.parametrize("field", ["source_yaml", "submitted"])
+    @pytest.mark.parametrize("field", ["source_yaml", "effective_yaml", "submitted"])
     @pytest.mark.parametrize("depth", [28, 30, 31])
     def test_parameter_embedded_document_depth(
         self, client, exec_app, session, create_task_instance, field, depth
@@ -1012,12 +1012,13 @@ class TestRayDashboardIngestion:
         for _ in range(depth):
             document = {"child": document}
         component = {"status": "captured", "source": "runtime", "collected_at": "2026-12-10T00:00:00Z"}
-        if field == "source_yaml":
+        if field in {"source_yaml", "effective_yaml"}:
             component["files"] = [
                 {
                     "path": "nested.yaml",
                     "source": "package",
-                    "source_yaml": json.dumps(document),
+                    "source_yaml": json.dumps(document) if field == "source_yaml" else "count: 1",
+                    **({"effective_yaml": json.dumps(document)} if field == "effective_yaml" else {}),
                     "effective": {},
                 }
             ]
@@ -1032,11 +1033,68 @@ class TestRayDashboardIngestion:
                     "run_id": ti.run_id,
                     "task_id": ti.task_id,
                     "map_index": ti.map_index,
-                    "operator_yaml" if field == "source_yaml" else "dag_json": component,
+                    "operator_yaml" if field in {"source_yaml", "effective_yaml"} else "dag_json": component,
                 },
             },
         )
         assert response.status_code == (422 if depth > 30 else 201), response.json()
+
+    @pytest.mark.usefixtures("_use_real_jwt_bearer")
+    @pytest.mark.parametrize("api_version", ["2026-12-11", "2026-12-12"])
+    def test_effective_yaml_preserves_overrides_with_fixed_token(
+        self, client, session, create_task_instance, api_version
+    ):
+        with conf_vars(
+            {
+                ("api_auth", "ray_dashboard_ingestion_token"): "fixed-test-token",
+                ("api_auth", "jwt_secret"): "",
+                ("api_auth", "jwt_private_key_path"): "",
+            }
+        ):
+            ti = create_task_instance(task_id="effective_yaml", state=State.RUNNING)
+            session.commit()
+            identity = {
+                "dag_id": ti.dag_id,
+                "run_id": ti.run_id,
+                "task_id": ti.task_id,
+                "map_index": ti.map_index,
+            }
+            file = {
+                "source": "package",
+                "path": "operator.yaml",
+                "source_yaml": "count: 1",
+                "effective": {"count": 4},
+            }
+            if api_version == "2026-12-12":
+                file["effective_yaml"] = "count: 4\npassword: hidden-secret"
+            response = client.post(
+                f"/execution/task-instances/{ti.id}/ray-dashboard/ingest",
+                json={
+                    "try_number": ti.try_number,
+                    "parameter_snapshot": {
+                        **identity,
+                        "operator_yaml": {
+                            "status": "captured",
+                            "source": "ray_runtime",
+                            "collected_at": "2026-12-12T00:00:00Z",
+                            "files": [file],
+                        },
+                    },
+                },
+                headers={"Airflow-API-Version": api_version, "Authorization": "Bearer fixed-test-token"},
+            )
+            assert response.status_code == 201, response.json()
+            session.expire_all()
+            saved = session.scalar(select(TaskParameterSnapshot).filter_by(**identity)).operator_yaml[
+                "files"
+            ][0]
+            assert saved["source_yaml"].strip() == "count: 1"
+            assert saved["effective"] == {"count": 4}
+            if api_version == "2026-12-12":
+                assert "count: 4" in saved["effective_yaml"]
+                assert "hidden-secret" not in saved["effective_yaml"]
+            else:
+                assert saved.get("effective_yaml") is None
 
     def test_metric_post_retries_do_not_duplicate_samples(self, client, session, create_task_instance):
         ti = create_task_instance(task_id="retry_ray_metrics", state=State.RUNNING)

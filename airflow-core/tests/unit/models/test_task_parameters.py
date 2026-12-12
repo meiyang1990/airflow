@@ -46,6 +46,7 @@ def test_sanitize_structured_and_embedded_parameters():
         "files": [
             {
                 "source_yaml": "password: hidden-secret\ncount: 2",
+                "effective_yaml": "password: hidden-secret\ncount: 4",
                 "source": "https://user:pass@host/config?token=hidden-secret",
             }
         ],
@@ -55,6 +56,7 @@ def test_sanitize_structured_and_embedded_parameters():
     assert "hidden-secret" not in str(sanitized)
     assert "user:pass" not in str(sanitized)
     assert "count: 2" in sanitized["files"][0]["source_yaml"]
+    assert "count: 4" in sanitized["files"][0]["effective_yaml"]
 
 
 @pytest.mark.parametrize("kind", ["bytes", "files", "depth"])

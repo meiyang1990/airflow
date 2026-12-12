@@ -4636,6 +4636,17 @@ export const $ParameterFile = {
             },
             type: 'object',
             title: 'Effective'
+        },
+        effective_yaml: {
+            anyOf: [
+                {
+                    type: 'string'
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Effective Yaml'
         }
     },
     additionalProperties: false,

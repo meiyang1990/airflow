@@ -136,7 +136,7 @@ describe("TaskParameters", () => {
     expect(screen.queryByText(/historical-input/u)).not.toBeInTheDocument();
   });
 
-  it("shows only YAML source without effective overrides", async () => {
+  it("keeps legacy YAML source when no final YAML was captured", async () => {
     mockSnapshot({
       dag_json: null,
       operator_yaml: {
@@ -162,6 +162,33 @@ describe("TaskParameters", () => {
     expect(container).not.toHaveTextContent("count: 4");
     expect(screen.queryByText("运行时有效配置")).not.toBeInTheDocument();
     expect(blocks[0]?.querySelector("span[style*=color]")).toBeInTheDocument();
+  });
+
+  it("shows captured effective YAML with json_conf overrides alongside its source", async () => {
+    mockSnapshot({
+      dag_json: null,
+      operator_yaml: {
+        ...component,
+        files: [
+          {
+            effective: { count: 4 },
+            effective_yaml: "count: 4",
+            path: "configs/actual.yaml",
+            scope: "",
+            source: "runtime_package",
+            source_yaml: "count: 2",
+          },
+        ],
+      },
+    });
+    const { container } = render(<TaskParameters />, { wrapper: TestWrapper });
+
+    expect(await screen.findByText("最终生效 YAML（已应用 json_conf 覆盖，已脱敏）")).toBeInTheDocument();
+    const blocks = container.querySelectorAll("code.language-yaml");
+
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0]).toHaveTextContent("count: 4");
+    expect(blocks[1]).toHaveTextContent("count: 2");
   });
 
   it("starts both parameter sections collapsed and lets users toggle them independently", async () => {

@@ -36,6 +36,7 @@ class ParameterFile(StrictBaseModel):
     fingerprint: str = Field(default="", max_length=64)
     source_yaml: str
     effective: dict[str, JsonValue]
+    effective_yaml: str | None = None
 
 
 class ParameterComponent(StrictBaseModel):
@@ -83,6 +84,8 @@ class ParameterComponent(StrictBaseModel):
             seen_files.add(identity)
             try:
                 check_depth(yaml.safe_load(file.source_yaml))
+                if file.effective_yaml is not None:
+                    check_depth(yaml.safe_load(file.effective_yaml))
             except yaml.YAMLError as error:
                 raise ValueError("Invalid parameter YAML") from error
         return self

@@ -194,6 +194,14 @@ export const TaskParameters = () => {
                             {file.path} {file.scope}
                           </summary>
                           <Text>{file.source}</Text>
+                          {file.effective_yaml !== undefined && file.effective_yaml !== null ? (
+                            <>
+                              <Heading mt={3} size="xs">
+                                最终生效 YAML（已应用 json_conf 覆盖，已脱敏）
+                              </Heading>
+                              <ConfigurationText language="yaml" value={file.effective_yaml} />
+                            </>
+                          ) : undefined}
                           <Heading mt={3} size="xs">
                             原始 YAML（已脱敏）
                           </Heading>

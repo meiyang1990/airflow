@@ -78,14 +78,14 @@ def sanitize_parameters(value: Any, *, name: str = "", depth: int = 0) -> Any:
     if isinstance(value, list):
         return [sanitize_parameters(item, depth=depth + 1) for item in value]
     if isinstance(value, str):
-        if name in {"source_yaml", "submitted"}:
+        if name in {"source_yaml", "effective_yaml", "submitted"}:
             try:
                 loaded = yaml.safe_load(value)
                 if isinstance(loaded, (dict, list)):
                     safe = sanitize_parameters(loaded)
                     return (
                         yaml.safe_dump(safe, allow_unicode=True, sort_keys=False)
-                        if name == "source_yaml"
+                        if name in {"source_yaml", "effective_yaml"}
                         else json.dumps(safe, ensure_ascii=False)
                     )
             except yaml.YAMLError:

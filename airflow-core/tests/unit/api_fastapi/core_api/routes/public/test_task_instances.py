@@ -6784,6 +6784,7 @@ class TestTaskParameters:
                     "path": "config.yaml",
                     "source": "package",
                     "source_yaml": "count: 2\npassword: hidden-secret",
+                    "effective_yaml": "count: 4\npassword: hidden-secret",
                     "effective": {"count": 4, "password": "hidden-secret"},
                 }
             ],
@@ -6802,6 +6803,7 @@ class TestTaskParameters:
         assert data[endpoint]["effective"] == {"count": 4, "password": "***"}
         assert "hidden-secret" not in original.text
         assert data[endpoint]["files"][0]["effective"]["password"] == "***"
+        assert "count: 4" in data[endpoint]["files"][0]["effective_yaml"]
         assert "try_number" not in data
         assert ("operator_yaml" if endpoint == "json_conf" else "json_conf") not in data
         TaskInstanceHistory.record_ti(ti, session=session)
