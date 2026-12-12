@@ -32,6 +32,8 @@ import { useColorMode } from "src/context/colorMode";
 import { isStatePending, useAutoRefresh } from "src/utils";
 import { oneDark, oneLight, SyntaxHighlighter } from "src/utils/syntaxHighlighter";
 
+import { formatEffectiveYaml } from "./formatEffectiveYaml";
+
 const collectionStates = {
   captured: "已采集",
   failed: "采集不完整或失败",
@@ -199,7 +201,10 @@ export const TaskParameters = () => {
                               <Heading mt={3} size="xs">
                                 最终生效 YAML（已应用 json_conf 覆盖，已脱敏）
                               </Heading>
-                              <ConfigurationText language="yaml" value={file.effective_yaml} />
+                              <ConfigurationText
+                                language="yaml"
+                                value={formatEffectiveYaml(file.source_yaml, file.effective_yaml)}
+                              />
                             </>
                           ) : undefined}
                           <Heading mt={3} size="xs">

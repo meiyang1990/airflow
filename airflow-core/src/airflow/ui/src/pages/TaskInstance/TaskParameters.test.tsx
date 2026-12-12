@@ -171,12 +171,19 @@ describe("TaskParameters", () => {
         ...component,
         files: [
           {
-            effective: { count: 4 },
-            effective_yaml: "count: 4",
+            effective_yaml: `resolved_path: /tmp/runtime
+stages:
+- resolved_operator_chain: /tmp/chain
+  execution: {pending_window: 0, actor: {num_gpus: 0.0, memory: ''}, num_actors: 800}
+- repartition: {enabled: false, keys: [id, group], source: upstream}
+  execution: {num_actors: 4}`,
             path: "configs/actual.yaml",
             scope: "",
             source: "runtime_package",
-            source_yaml: "count: 2",
+            source_yaml: `version: 1
+stages:
+- execution: {num_actors: 1200, actor: {num_gpus: 1}}
+- repartition: {enabled: true, keys: [task_id]}`,
           },
         ],
       },
@@ -187,8 +194,11 @@ describe("TaskParameters", () => {
     const blocks = container.querySelectorAll("code.language-yaml");
 
     expect(blocks).toHaveLength(2);
-    expect(blocks[0]).toHaveTextContent("count: 4");
-    expect(blocks[1]).toHaveTextContent("count: 2");
+    expect(blocks[0]).toHaveTextContent("version: 1");
+    expect(blocks[0]).toHaveTextContent("num_actors: 800, actor: { num_gpus: 0 }");
+    expect(blocks[0]).toHaveTextContent("enabled: false, keys: [ id, group ]");
+    expect(blocks[0]).not.toHaveTextContent(/resolved_|pending_window|memory|source:|num_actors: 4/u);
+    expect(blocks[1]).toHaveTextContent("num_actors: 1200");
   });
 
   it("starts both parameter sections collapsed and lets users toggle them independently", async () => {
