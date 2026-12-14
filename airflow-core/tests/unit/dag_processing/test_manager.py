@@ -403,6 +403,27 @@ class TestDagFileProcessorManager:
         manager.handle_removed_files(known_files={bundle_name: {file}})
         assert manager._processors == {file: mock_processor}
 
+    def test_handle_removed_files_preserves_versioned_callbacks(self, tmp_path):
+        manager = DagFileProcessorManager(max_runs=1)
+        current = DagFileInfo(Path("current.py"), "testing", tmp_path)
+        removed = DagFileInfo(Path("removed.py"), "testing", tmp_path)
+        pending_callback = DagFileInfo(current.rel_path, "testing", tmp_path / "v1", bundle_version="v1")
+        running_callback = DagFileInfo(removed.rel_path, "testing", tmp_path / "v2", bundle_version="v2")
+        callback_processor = MagicMock(spec=DagFileProcessorProcess)
+        removed_processor = MagicMock(spec=DagFileProcessorProcess)
+
+        manager._file_queue = deque([pending_callback, removed, current])
+        manager._processors = {running_callback: callback_processor, removed: removed_processor}
+        manager._file_stats.update({running_callback: DagFileStat(), removed: DagFileStat()})
+
+        manager.handle_removed_files(known_files={"testing": {current}})
+
+        assert manager._file_queue == deque([pending_callback, current])
+        assert manager._processors == {running_callback: callback_processor}
+        assert set(manager._file_stats) == {running_callback}
+        callback_processor.kill.assert_not_called()
+        removed_processor.kill.assert_called_once_with(signal.SIGKILL)
+
     @conf_vars({("dag_processor", "file_parsing_sort_mode"): "alphabetical"})
     def test_files_in_queue_sorted_alphabetically(self):
         """Test dag files are sorted alphabetically"""

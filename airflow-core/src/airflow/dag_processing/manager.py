@@ -34,6 +34,7 @@ import zipfile
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from itertools import chain
 from operator import attrgetter, itemgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
@@ -905,6 +906,9 @@ class DagFileProcessorManager(LoggingMixin):
 
         for v in known_files.values():
             files_set |= v
+
+        # Versioned callbacks use a separate checkout and are absent from the current bundle scan.
+        files_set.update(file for file in chain(self._file_queue, self._processors) if file.bundle_version)
 
         self.purge_removed_files_from_queue(present=files_set)
         self.terminate_orphan_processes(present=files_set)

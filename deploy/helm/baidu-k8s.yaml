@@ -467,7 +467,19 @@ extraSecrets: {}
 #    * key (templated) is the name of the ConfigMap that will be created
 #    * value: an object with the standard 'data' key.
 #          The value associated with this keys must be a string (templated)
-extraConfigMaps: {}
+extraConfigMaps:
+  '{{ .Release.Name }}-feishu-dag-run-notifications':
+    useHelmHooks: false
+    data: |
+      notifications.yaml: |
+        enabled: true
+        defaults:
+          success:
+            enabled: true
+            notify_scoped_user: true
+          failure:
+            enabled: true
+            notify_scoped_user: true
 # extraConfigMaps:
 #   '{{ .Release.Name }}-airflow-variables':
 #     labels:
@@ -3159,9 +3171,15 @@ dagProcessor:
     - name: openmetadata-generated-configs
       persistentVolumeClaim:
         claimName: airflow-openmetadata-configs
+    - name: feishu-dag-run-notifications
+      configMap:
+        name: '{{ .Release.Name }}-feishu-dag-run-notifications'
   extraVolumeMounts:
     - name: openmetadata-generated-configs
       mountPath: /opt/airflow/dag_generated_configs
+    - name: feishu-dag-run-notifications
+      mountPath: /opt/airflow/feishu-dag-run-notifications
+      readOnly: true
   # It can be templated like in the following example:
   #  extraVolumes:
   #    - name: my-templated-extra-volume
@@ -3257,6 +3275,8 @@ dagProcessor:
   env:
     - name: AIRFLOW__DAG_PROCESSOR__PARSING_PROCESSES
       value: "6"
+    - name: FEISHU_DAG_RUN_NOTIFICATIONS_CONFIG
+      value: /opt/airflow/feishu-dag-run-notifications/notifications.yaml
 
 # Flower settings
 flower:
