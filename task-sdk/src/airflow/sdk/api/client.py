@@ -454,11 +454,37 @@ class TaskInstanceOperations:
     def publish_ray_dashboard_metric_samples(
         self, id: uuid.UUID, msg: RayDashboardMetricSamples
     ) -> OKResponse:
-        """Publish Ray Dashboard metric samples via the API server."""
-        self.client.post(
-            f"task-instances/{id}/ray-dashboard/metrics",
-            content=msg.model_dump_json(exclude={"type", "wait_for_delivery"}, exclude_unset=True),
-        )
+        """Publish Ray Dashboard metric samples in sequential, size-limited requests."""
+        first_error: httpx.HTTPError | None = None
+        for batch_number, batch in enumerate(msg.iter_batches(), start=1):
+            try:
+                self.publish_ray_dashboard_metric_batch(id, batch, batch_number=batch_number)
+            except httpx.HTTPError as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+        return OKResponse(ok=True)
+
+    def publish_ray_dashboard_metric_batch(
+        self, id: uuid.UUID, batch: RayDashboardMetricSamples, *, batch_number: int
+    ) -> OKResponse:
+        """Publish one prepared batch and log HTTP failures with its number and size."""
+        try:
+            self.client.post(
+                f"task-instances/{id}/ray-dashboard/metrics",
+                content=batch.model_dump_json(exclude={"type", "wait_for_delivery"}, exclude_unset=True),
+            )
+        except httpx.HTTPError as error:
+            log.warning(
+                "Ray Dashboard metric batch failed",
+                task_instance_id=str(id),
+                batch_number=batch_number,
+                sample_count=len(batch.samples),
+                error_type=type(error).__name__,
+                status_code=error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None,
+            )
+            raise
         return OKResponse(ok=True)
 
 

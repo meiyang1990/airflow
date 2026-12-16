@@ -714,6 +714,80 @@ class TestTaskInstanceOperations:
 
         assert result == OKResponse(ok=True)
 
+    @pytest.mark.parametrize("batch_sizes", [(1000,), (1000, 1), (1000, 1000, 501)])
+    def test_publish_ray_dashboard_metric_samples_in_batches(self, batch_sizes):
+        ti_id = uuid7()
+        sampled_at = timezone.parse("2026-09-17T00:00:00Z")
+        samples = [
+            RayDashboardMetricSample(
+                metric_name="ray_node_cpu_utilization",
+                labels={"ip": f"10.0.{index // 256}.{index % 256}", "RayNodeType": "worker"},
+                value=float(index),
+                sampled_at=sampled_at,
+            )
+            for index in range(sum(batch_sizes))
+        ]
+        batches = []
+
+        def accepted(request: httpx.Request) -> httpx.Response:
+            assert request.method == "POST"
+            assert request.url.path == f"/task-instances/{ti_id}/ray-dashboard/metrics"
+            payload = json.loads(request.read())
+            assert payload.keys() == {"samples"}
+            batches.append(payload["samples"])
+            return httpx.Response(201)
+
+        with make_client(httpx.MockTransport(accepted)) as client:
+            response = client.task_instances.publish_ray_dashboard_metric_samples(
+                ti_id, RayDashboardMetricSamples(samples=samples, wait_for_delivery=False)
+            )
+
+        assert response == OKResponse(ok=True)
+        assert tuple(map(len, batches)) == batch_sizes
+        assert [sample for batch in batches for sample in batch] == [
+            sample.model_dump(mode="json", exclude_unset=True) for sample in samples
+        ]
+
+    @pytest.mark.parametrize("failure_status", [422, 503, None])
+    def test_publish_ray_dashboard_metric_samples_continues_after_batch_failure(
+        self, cap_structlog, failure_status
+    ):
+        ti_id = uuid7()
+        sample = RayDashboardMetricSample(
+            metric_name="ray_node_cpu_utilization",
+            value=0.0,
+            sampled_at=timezone.parse("2026-09-17T00:00:00Z"),
+        )
+        batch_sizes = []
+
+        def handle_request(request):
+            batch_sizes.append(len(json.loads(request.content)["samples"]))
+            if len(batch_sizes) != 2:
+                return httpx.Response(201)
+            if failure_status is None:
+                raise httpx.ReadTimeout("Metric batch timed out", request=request)
+            return httpx.Response(failure_status, json={"detail": "Metric batch rejected"})
+
+        message = RayDashboardMetricSamples(samples=[sample] * 2001, wait_for_delivery=False)
+        error_type = httpx.ReadTimeout if failure_status is None else ServerResponseError
+        with (
+            make_client(httpx.MockTransport(handle_request)) as client,
+            client.for_background_requests(retry_requests=False) as background,
+        ):
+            with pytest.raises(error_type):
+                background.task_instances.publish_ray_dashboard_metric_samples(ti_id, message)
+
+        assert batch_sizes == [1000, 1000, 1]
+        assert {
+            "event": "Ray Dashboard metric batch failed",
+            "log_level": "warning",
+            "task_instance_id": str(ti_id),
+            "batch_number": 2,
+            "sample_count": 1000,
+            "error_type": error_type.__name__,
+            "status_code": failure_status,
+        } in cap_structlog
+
     def test_get_count_basic(self):
         """Test basic get_count functionality with just dag_id."""
 

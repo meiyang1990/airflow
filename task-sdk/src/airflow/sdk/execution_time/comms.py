@@ -918,6 +918,9 @@ class RayDashboardSnapshot(BaseModel):
     type: Literal["RayDashboardSnapshot"] = "RayDashboardSnapshot"
 
 
+RAY_DASHBOARD_MAX_METRIC_BATCH_SIZE = 1000
+
+
 class RayDashboardMetricSample(BaseModel):
     """A directly collected Ray metric sample."""
 
@@ -929,11 +932,17 @@ class RayDashboardMetricSample(BaseModel):
 
 
 class RayDashboardMetricSamples(BaseModel):
-    """Publish a bounded batch of directly collected Ray metric samples."""
+    """Publish directly collected Ray metric samples."""
 
     samples: list[RayDashboardMetricSample]
     wait_for_delivery: bool = True
     type: Literal["RayDashboardMetricSamples"] = "RayDashboardMetricSamples"
+
+    def iter_batches(self) -> Iterator[RayDashboardMetricSamples]:
+        """Split a collection round into batches accepted by the Execution API."""
+        batch_size = RAY_DASHBOARD_MAX_METRIC_BATCH_SIZE
+        for start in range(0, len(self.samples) or 1, batch_size):
+            yield self.model_copy(update={"samples": self.samples[start : start + batch_size]})
 
 
 class ResendLoggingFD(BaseModel):

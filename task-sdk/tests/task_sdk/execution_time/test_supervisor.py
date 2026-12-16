@@ -587,7 +587,7 @@ class TestWatchedSubprocess:
         [
             (RayDashboardMetadata(), "publish_ray_dashboard_metadata"),
             (RayDashboardSnapshot(section="jobs"), "publish_ray_dashboard_snapshot"),
-            (RayDashboardMetricSamples(samples=[]), "publish_ray_dashboard_metric_samples"),
+            (RayDashboardMetricSamples(samples=[]), "publish_ray_dashboard_metric_batch"),
         ],
     )
     @pytest.mark.parametrize("timeout", [False, True])
@@ -611,7 +611,7 @@ class TestWatchedSubprocess:
 
         client = make_client(httpx.MockTransport(handle_request))
 
-        def slow_publish(operations, ti_id, msg):
+        def slow_publish(operations, ti_id, msg, *, batch_number=None):
             assert operations.client is not client
             entered.set()
             assert release.wait(5), "metric request blocked heartbeat processing"
@@ -676,7 +676,7 @@ class TestWatchedSubprocess:
 
         client = make_client(httpx.MockTransport(handle_request))
 
-        def blocked_write(operations, ti_id, msg):
+        def blocked_write(operations, ti_id, msg, *, batch_number=None):
             assert operations.client is not client
             entered.set()
             try:
@@ -685,7 +685,7 @@ class TestWatchedSubprocess:
             finally:
                 finished.set()
 
-        method = "publish_ray_dashboard_" + ("metric_samples" if kind == "metric_samples" else kind)
+        method = "publish_ray_dashboard_" + ("metric_batch" if kind == "metric_samples" else kind)
         monkeypatch.setattr(sdk_client.TaskInstanceOperations, method, blocked_write)
 
         def subprocess_main():
@@ -1697,9 +1697,9 @@ REQUEST_TEST_CASES = [
                 )
             ]
         ),
-        test_id="publish_ray_dashboard_metric_samples",
+        test_id="publish_ray_dashboard_metric_batch",
         client_mock=ClientMock(
-            method_path="task_instances.publish_ray_dashboard_metric_samples",
+            method_path="task_instances.publish_ray_dashboard_metric_batch",
             args=(
                 TI_ID,
                 RayDashboardMetricSamples(
@@ -1714,6 +1714,7 @@ REQUEST_TEST_CASES = [
                     ]
                 ),
             ),
+            kwargs={"batch_number": 1},
             response=OKResponse(ok=True),
         ),
         expected_body={"ok": True, "type": "OKResponse"},
@@ -2832,6 +2833,8 @@ class TestHandleRequest:
     @pytest.fixture
     def watched_subprocess(self, mocker):
         read_end, write_end = socket.socketpair()
+        process = mocker.Mock(spec=psutil.Process)
+        process.wait.side_effect = psutil.TimeoutExpired(0)
 
         subprocess = ActivitySubprocess(
             process_log=mocker.MagicMock(),
@@ -2839,7 +2842,7 @@ class TestHandleRequest:
             pid=12345,
             stdin=write_end,
             client=mocker.MagicMock(spec=sdk_client.Client),
-            process=mocker.Mock(),
+            process=process,
         )
 
         subprocess.client.for_background_requests.return_value.__enter__.return_value = subprocess.client
@@ -2891,7 +2894,7 @@ class TestHandleRequest:
         generator.send(req_frame)
 
         if isinstance(message, (RayDashboardMetadata, RayDashboardSnapshot, RayDashboardMetricSamples)):
-            watched_subprocess._dashboard_request[1].result(timeout=2)
+            watched_subprocess._dashboard_request.future.result(timeout=2)
             watched_subprocess._drain_dashboard_response()
 
         if mask_secret_args is not None:
@@ -2934,7 +2937,7 @@ class TestHandleRequest:
         error = error_type("network unavailable")
         if background:
             msg = RayDashboardMetricSamples(samples=[])
-            method = proc.client.task_instances.publish_ray_dashboard_metric_samples
+            method = proc.client.task_instances.publish_ray_dashboard_metric_batch
         else:
             msg = GetVariable(key="key")
             method = proc.client.variables.get
@@ -2944,7 +2947,7 @@ class TestHandleRequest:
         generator.send(_RequestFrame(id=42, body=msg.model_dump()))
         if background:
             with pytest.raises(error_type):
-                proc._dashboard_request[1].result(timeout=2)
+                proc._dashboard_request.future.result(timeout=2)
             proc._drain_dashboard_response()
         reader.settimeout(1)
         size = int.from_bytes(reader.recv(4), "big")
@@ -2966,7 +2969,7 @@ class TestHandleRequest:
         mocker.patch("airflow.sdk.execution_time.supervisor.threading.Thread", return_value=pending)
         send = mocker.patch.object(ActivitySubprocess, "send_msg", autospec=True)
         proc._submit_dashboard_request(RayDashboardMetricSamples(samples=[]), 1)
-        future = proc._dashboard_request[1]
+        future = proc._dashboard_request.future
         for request_id in range(2, 9):
             proc._submit_dashboard_request(RayDashboardMetricSamples(samples=[]), request_id)
         proc._submit_dashboard_request(RayDashboardMetricSamples(samples=[]), 9)
@@ -2980,6 +2983,60 @@ class TestHandleRequest:
         send.assert_not_called()
         assert proc._dashboard_request is None
 
+    @pytest.mark.parametrize(("task_exited", "first_status"), [(True, 201), (False, 201), (False, 422)])
+    def test_supervisor_controls_dashboard_metric_batch_dispatch(
+        self, watched_subprocess, task_exited, first_status
+    ):
+        proc, _ = watched_subprocess
+        entered = threading.Event()
+        release = threading.Event()
+        batch_sizes = []
+        sample = RayDashboardMetricSample(
+            metric_name="ray_node_cpu_utilization",
+            value=0.0,
+            sampled_at=timezone.parse("2026-09-17T00:00:00Z"),
+        )
+
+        def handle_request(request):
+            batch_sizes.append(len(json.loads(request.content)["samples"]))
+            if len(batch_sizes) == 1:
+                entered.set()
+                assert release.wait(5)
+                return httpx.Response(first_status)
+            return httpx.Response(201)
+
+        with make_client(httpx.MockTransport(handle_request)) as client:
+            proc.client = client
+            proc._submit_dashboard_request(
+                RayDashboardMetricSamples(samples=[sample] * 1001, wait_for_delivery=False), 1
+            )
+            future = proc._dashboard_request.future
+            try:
+                assert entered.wait(5)
+                if task_exited:
+                    proc._process.wait.side_effect = None
+                    proc._process.wait.return_value = 0
+            finally:
+                release.set()
+
+            if first_status == 422:
+                with pytest.raises(httpx.HTTPStatusError):
+                    future.result(timeout=5)
+            else:
+                assert future.result(timeout=5) == OKResponse(ok=True)
+            # The worker has finished, but it may not dispatch the next batch before the supervisor polls.
+            assert batch_sizes == [1000]
+            assert proc._exit_code is None
+
+            proc._drain_dashboard_response()
+            if not task_exited:
+                assert proc._dashboard_request.future.result(timeout=5) == OKResponse(ok=True)
+                proc._drain_dashboard_response()
+            assert proc._dashboard_request is None
+            assert proc._exit_code == (0 if task_exited else None)
+
+        assert batch_sizes == ([1000] if task_exited else [1000, 1])
+
     @pytest.mark.parametrize("background", [False, True])
     def test_non_json_http_error_is_returned_to_task(self, watched_subprocess, background):
         proc, reader = watched_subprocess
@@ -2990,7 +3047,7 @@ class TestHandleRequest:
         )
         if background:
             msg = RayDashboardMetricSamples(samples=[])
-            proc.client.task_instances.publish_ray_dashboard_metric_samples.side_effect = error
+            proc.client.task_instances.publish_ray_dashboard_metric_batch.side_effect = error
         else:
             msg = GetVariable(key="key")
             proc.client.variables.get.side_effect = error
@@ -2999,7 +3056,7 @@ class TestHandleRequest:
         generator.send(_RequestFrame(id=42, body=msg.model_dump()))
         if background:
             with pytest.raises(httpx.HTTPStatusError):
-                proc._dashboard_request[1].result(timeout=2)
+                proc._dashboard_request.future.result(timeout=2)
             proc._drain_dashboard_response()
         reader.settimeout(1)
         size = int.from_bytes(reader.recv(4), "big")
@@ -3015,7 +3072,7 @@ class TestHandleRequest:
             (RayDashboardSnapshot(section="jobs", wait_for_delivery=False), "publish_ray_dashboard_snapshot"),
             (
                 RayDashboardMetricSamples(samples=[], wait_for_delivery=False),
-                "publish_ray_dashboard_metric_samples",
+                "publish_ray_dashboard_metric_batch",
             ),
         ],
     )
@@ -3028,7 +3085,7 @@ class TestHandleRequest:
         next(generator)
         generator.send(_RequestFrame(id=1, body=message.model_dump()))
         with pytest.raises(error_type):
-            proc._dashboard_request[1].result(timeout=2)
+            proc._dashboard_request.future.result(timeout=2)
         reader.settimeout(1)
         size = int.from_bytes(reader.recv(4), "big")
         accepted = msgspec.msgpack.decode(reader.recv(size), type=_ResponseFrame)

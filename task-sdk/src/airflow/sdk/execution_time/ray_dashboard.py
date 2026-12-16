@@ -29,6 +29,7 @@ import httpx
 import structlog
 
 from airflow.sdk.execution_time.comms import (
+    RAY_DASHBOARD_MAX_METRIC_BATCH_SIZE,
     OKResponse,
     RayDashboardMetadata,
     RayDashboardMetricSample,
@@ -42,7 +43,6 @@ if TYPE_CHECKING:
     from pydantic import JsonValue
 
 
-RAY_DASHBOARD_MAX_METRIC_BATCH_SIZE = 1000
 log = structlog.get_logger(__name__)
 
 _PROMETHEUS_SAMPLE_RE = re.compile(

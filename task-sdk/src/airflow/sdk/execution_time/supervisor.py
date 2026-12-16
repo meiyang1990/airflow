@@ -140,6 +140,8 @@ except ImportError:
     send_fds = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from structlog.typing import FilteringBoundLogger, WrappedLogger
     from typing_extensions import Self
 
@@ -153,6 +155,16 @@ __all__ = ["ActivitySubprocess", "WatchedSubprocess", "supervise"]
 
 RayDashboardWrite = RayDashboardMetadata | RayDashboardSnapshot | RayDashboardMetricSamples
 MAX_PENDING_DASHBOARD_REQUESTS = 8
+
+
+@attrs.define
+class _DashboardRequest:
+    request_id: int
+    message: RayDashboardWrite
+    batches: Iterator[tuple[int, RayDashboardWrite]]
+    future: Future[comms.OKResponse] = attrs.field(init=False)
+    first_error: httpx.HTTPError | None = None
+
 
 log: FilteringBoundLogger = structlog.get_logger(logger_name="supervisor")
 
@@ -994,9 +1006,7 @@ class ActivitySubprocess(WatchedSubprocess):
 
     _task_end_time_monotonic: float | None = attrs.field(default=None, init=False)
     _rendered_map_index: str | None = attrs.field(default=None, init=False)
-    _dashboard_request: tuple[int, Future[comms.OKResponse], RayDashboardWrite] | None = attrs.field(
-        default=None, init=False
-    )
+    _dashboard_request: _DashboardRequest | None = attrs.field(default=None, init=False)
     _dashboard_queue: deque[tuple[int, RayDashboardWrite]] = attrs.field(factory=deque, init=False)
 
     decoder: ClassVar[TypeAdapter[ToSupervisor]] = TypeAdapter(ToSupervisor)
@@ -1295,8 +1305,21 @@ class ActivitySubprocess(WatchedSubprocess):
         if self._dashboard_request is not None or not self._dashboard_queue:
             return
         request_id, msg = self._dashboard_queue.popleft()
+        batches = msg.iter_batches() if isinstance(msg, RayDashboardMetricSamples) else iter((msg,))
+        request = _DashboardRequest(request_id, msg, enumerate(batches, start=1))
+        self._dispatch_dashboard_batch(request, *next(request.batches))
+
+    def _dispatch_dashboard_batch(
+        self, request: _DashboardRequest, batch_number: int, msg: RayDashboardWrite
+    ) -> None:
+        # Only the supervisor can admit a batch, after checking for an exit since the last dispatch.
+        if self._check_subprocess_exit() is not None:
+            self._dashboard_request = None
+            self._dashboard_queue.clear()
+            return
         future: Future[comms.OKResponse] = Future()
-        self._dashboard_request = (request_id, future, msg)
+        request.future = future
+        self._dashboard_request = request
 
         def publish() -> None:
             try:
@@ -1306,7 +1329,9 @@ class ActivitySubprocess(WatchedSubprocess):
                     elif isinstance(msg, RayDashboardSnapshot):
                         response = client.task_instances.publish_ray_dashboard_snapshot(self.id, msg)
                     else:
-                        response = client.task_instances.publish_ray_dashboard_metric_samples(self.id, msg)
+                        response = client.task_instances.publish_ray_dashboard_metric_batch(
+                            self.id, msg, batch_number=batch_number
+                        )
                 future.set_result(response)
             except Exception as exc:
                 future.set_exception(exc)
@@ -1321,30 +1346,34 @@ class ActivitySubprocess(WatchedSubprocess):
             self._dashboard_request = None
             self._dashboard_queue.clear()
             return
-        if self._dashboard_request is None:
+        request = self._dashboard_request
+        if request is None or not request.future.done():
             return
-        request_id, future, msg = self._dashboard_request
-        if not future.done():
-            return
+        error = request.future.exception()
+        if error is None or isinstance(error, httpx.HTTPError):
+            if request.first_error is None:
+                request.first_error = error
+            if (next_batch := next(request.batches, None)) is not None:
+                self._dispatch_dashboard_batch(request, *next_batch)
+                return
+            error = request.first_error
+
         self._dashboard_request = None
         # Only the supervisor thread writes protocol frames; the HTTP worker cannot
         # interleave them with heartbeat-driven termination or another SDK response.
         with suppress(BrokenPipeError, ConnectionResetError):
-            try:
-                response = future.result()
-            except Exception as exc:
-                if msg.wait_for_delivery:
-                    self._send_api_error(exc, request_id, log)
+            if error is not None:
+                if request.message.wait_for_delivery:
+                    self._send_api_error(error, request.request_id, log)
                 else:
                     log.warning(
                         "Ray Dashboard write failed; ignored",
-                        error_type=type(exc).__name__,
-                        message=str(exc)[:1000],
-                        section=msg.type,
+                        error_type=type(error).__name__,
+                        message=str(error)[:1000],
+                        section=request.message.type,
                     )
-            else:
-                if msg.wait_for_delivery:
-                    self.send_msg(response, request_id=request_id)
+            elif request.message.wait_for_delivery:
+                self.send_msg(request.future.result(), request_id=request.request_id)
         self._start_dashboard_request()
 
     def _handle_request(self, msg: ToSupervisor, log: FilteringBoundLogger, req_id: int):
