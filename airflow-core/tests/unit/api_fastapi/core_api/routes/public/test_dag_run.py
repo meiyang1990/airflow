@@ -1164,9 +1164,15 @@ class TestPatchDagRun:
         with dag_maker("parent", schedule=None, start_date=START_DATE1, serialized=True):
             EmptyOperator(task_id="run_a")
             EmptyOperator(task_id="run_b")
-        dag_maker.create_dagrun(run_id="parent_run", state=DagRunState.RUNNING, logical_date=LOGICAL_DATE1)
+            EmptyOperator(task_id="run_done")
+        parent = dag_maker.create_dagrun(
+            run_id="parent_run", state=DagRunState.RUNNING, logical_date=LOGICAL_DATE1
+        )
+        parent.get_task_instance(task_id="run_done", session=session).state = State.SUCCESS
+        parent.get_task_instance(task_id="run_b", session=session).state = State.RUNNING
+        session.commit()
         identities = {}
-        for node in ("a", "b", "unrelated"):
+        for node in ("a", "b", "done", "unrelated"):
             child_id = f"child_{node}"
             run_id = f"workflow__parent__parent_run__{node if node != 'unrelated' else 'a'}"
             with dag_maker(child_id, schedule=None, start_date=START_DATE1, serialized=True):
@@ -1216,6 +1222,7 @@ class TestPatchDagRun:
             saved = session.scalar(select(DagRun.conf).filter_by(dag_id=target[0], run_id=target[1]))
             assert rayjob_cancel._marked(saved, "submit_ray_job" if scope == "child" else "run_a", -1)
             assert rayjob_cancel._marked(saved, "run_b", -1) == (scope == "workflow")
+            assert not rayjob_cancel._marked(saved, "run_done", -1)
             expected = ["a", "b"] if scope == "workflow" else ["a"]
             assert stop.call_count == len(expected)
             for node in expected:

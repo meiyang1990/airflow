@@ -27,9 +27,11 @@ import time
 from collections import defaultdict
 
 from sqlalchemy import event, select
+from urllib3 import exceptions as http_errors
 
 from airflow.models.dagrun import DagRun
 from airflow.models.taskinstance import TaskInstance
+from airflow.utils.state import TaskInstanceState
 from airflow.utils.types import DagRunTriggeredByType
 
 log = logging.getLogger(__name__)
@@ -151,11 +153,22 @@ def cancel_after_commit(session, dag_id, run_id, requested_by, tasks=None):
     conf = dict(run.conf or {})
     targets = list(_targets(dag_id, run_id, conf, tasks))
     if tasks is None:
-        tasks = set(
-            session.execute(
-                select(TaskInstance.task_id, TaskInstance.map_index).filter_by(dag_id=dag_id, run_id=run_id)
+        states = {
+            (task, index): state
+            for task, index, state in session.execute(
+                select(TaskInstance.task_id, TaskInstance.map_index, TaskInstance.state).filter_by(
+                    dag_id=dag_id, run_id=run_id
+                )
             ).tuples()
-        )
+        }
+        # A run failure must not invalidate replay of a successful task or workflow node.
+        # Retain frozen bindings without a TI: their external job may still be running.
+        tasks = {key for key, state in states.items() if state != TaskInstanceState.SUCCESS}
+        targets = [
+            (identity, fingerprint)
+            for identity, fingerprint in targets
+            if states.get((identity["task_id"], identity["map_index"])) != TaskInstanceState.SUCCESS
+        ]
     scope = {(task, index) for task, index in tasks if task == "submit_ray_job" or task.startswith("run_")}
     scope.update((identity["task_id"], identity["map_index"]) for identity, _ in targets)
     if scope:
@@ -183,6 +196,17 @@ def cancel_after_commit(session, dag_id, run_id, requested_by, tasks=None):
                 log.error("RayJob stop unconfirmed for %s (%s); check Reaper", identity, type(exc).__name__)
 
 
+def _retryable(exc):
+    if isinstance(exc, http_errors.MaxRetryError):
+        exc = exc.reason
+    if isinstance(exc, (TimeoutError, ConnectionError, http_errors.TimeoutError, http_errors.ProtocolError)):
+        return True
+    status = getattr(exc, "status", None)
+    if status == 0 and "SSL" in str(getattr(exc, "reason", "")):
+        return False
+    return status in {0, 404, 408, 429, 500, 502, 503, 504}
+
+
 def _cancel(identity, fingerprint, requested_by):
     from kubernetes import client
 
@@ -203,11 +227,7 @@ def _cancel(identity, fingerprint, requested_by):
                 return
             except Exception as exc:
                 # Retry transient failures and the create/GET race. Each pass revalidates the UID.
-                status = getattr(exc, "status", None)
-                if attempt == 2 or (
-                    not isinstance(exc, (TimeoutError, ConnectionError))
-                    and status not in {0, 404, 408, 429, 500, 502, 503, 504}
-                ):
+                if attempt == 2 or not _retryable(exc):
                     raise
                 time.sleep(0.2 * (attempt + 1))
 

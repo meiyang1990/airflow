@@ -4151,6 +4151,39 @@ class TestCancelChildDagRun:
 
 
 class TestGetTaskExecutionState:
+    def test_successful_submit_can_reclaim_after_run_failure_and_clear(
+        self, client, session, create_task_instance
+    ):
+        from airflow.api_fastapi.core_api.services.public.rayjob_cancel import cancel_after_commit
+        from airflow.models.taskinstance import clear_task_instances
+
+        ti = create_task_instance(
+            task_id="submit_ray_job", state=State.SUCCESS, dagrun_state=DagRunState.FAILED
+        )
+        session.commit()
+        cancel_after_commit(session, ti.dag_id, ti.run_id, "operator")
+        session.commit()
+        clear_task_instances([ti], session)
+        ti.dag_run.state = DagRunState.RUNNING
+        ti.state = State.RUNNING
+        ti.try_number += 1
+        session.commit()
+        response = client.get(
+            "/execution/task-instances/execution-state",
+            params={"dag_id": ti.dag_id, "run_id": ti.run_id, "task_id": ti.task_id},
+        )
+        assert response.status_code == 200
+        assert "rayjob_cancel_generation" not in response.json()
+        response = client.post(
+            f"/execution/task-instances/{ti.id}/claim-rayjob-execution",
+            params={
+                "source_try_number": ti.try_number,
+                "execution_key": "a" * 64,
+                "target_fingerprint": "b" * 64,
+            },
+        )
+        assert response.status_code == 204
+
     @pytest.mark.parametrize("scope", ["run", "node", "sibling", "rollback", "automatic"])
     def test_manual_cancel_survives_missing_binding(self, client, session, create_task_instance, scope):
         from airflow.api_fastapi.core_api.services.public.rayjob_cancel import _child_id, cancel_after_commit

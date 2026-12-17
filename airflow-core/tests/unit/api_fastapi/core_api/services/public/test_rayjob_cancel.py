@@ -23,6 +23,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from sqlalchemy.orm import Session
+from urllib3 import exceptions as http_errors
 
 from airflow.api_fastapi.core_api.services.public import rayjob_cancel as cancel
 
@@ -69,6 +70,25 @@ def test_dispatch_only_after_commit(whole_run):
         stop.assert_any_call(identity(1), "fp", "operator")
         session.commit()
         assert stop.call_count == (2 if whole_run else 1)
+
+
+def test_whole_run_excludes_success_by_map_index_from_marks_and_dispatch():
+    run = SimpleNamespace(conf=conf())
+    with Session() as session, patch.object(cancel, "_cancel") as stop:
+        session.begin()
+        session.scalar = Mock(return_value=run)
+        session.execute = Mock()
+        session.execute.return_value.tuples.return_value = [
+            ("submit_ray_job", 0, "success"),
+            ("submit_ray_job", 1, "running"),
+            ("submit_ray_job", 2, None),
+        ]
+        cancel.cancel_after_commit(session, "dag", "run", "operator")
+        session.commit()
+        assert not cancel._marked(run.conf, "submit_ray_job", 0)
+        assert cancel._marked(run.conf, "submit_ray_job", 1)
+        assert cancel._marked(run.conf, "submit_ray_job", 2)
+        stop.assert_called_once_with(identity(1), "fp", "operator")
 
 
 def test_rollback_or_cross_run_binding_never_stops():
@@ -263,13 +283,23 @@ def test_stop_during_create_requires_original_plan(clients, matched):
     custom.api_client.call_api.assert_called_once()
 
 
-def test_timeout_after_tombstone_retries_same_uid(clients, monkeypatch):
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError(),
+        http_errors.ReadTimeoutError(None, "/rayjobs", "timeout"),
+        http_errors.ConnectTimeoutError("timeout"),
+        http_errors.ProtocolError("connection reset"),
+        http_errors.MaxRetryError(None, "/rayjobs", reason=http_errors.ConnectTimeoutError("timeout")),
+    ],
+)
+def test_timeout_after_tombstone_retries_same_uid(clients, monkeypatch, error):
     core, custom = clients
     monkeypatch.setenv("RAYJOB_REAPER_K8S_CONN_ID", "test-ray")
     monkeypatch.setenv("RAYJOB_REAPER_NAMESPACE", "jobs")
     host = "https://ray.invalid"
     fp = cancel._digest({"connection": "test-ray", "namespace": "jobs", "host": host})
-    custom.api_client.call_api.side_effect = [TimeoutError(), {}]
+    custom.api_client.call_api.side_effect = [error, {}]
     with (
         patch("airflow.providers.cncf.kubernetes.hooks.kubernetes.KubernetesHook") as hook,
         patch("kubernetes.client.CoreV1Api", return_value=core),
@@ -281,3 +311,36 @@ def test_timeout_after_tombstone_retries_same_uid(clients, monkeypatch):
     assert custom.api_client.call_api.call_count == 2
     for call in custom.api_client.call_api.call_args_list:
         assert call.kwargs["body"][0]["value"] == "original"
+
+
+@pytest.mark.parametrize(
+    ("error", "attempts"),
+    [
+        (http_errors.ReadTimeoutError(None, "/rayjobs", "timeout"), 3),
+        (http_errors.MaxRetryError(None, "/rayjobs", reason=http_errors.SSLError("bad certificate")), 1),
+        (ValueError("Unbound or replaced RayJob"), 1),
+    ],
+)
+def test_retry_limit_and_permanent_failures(monkeypatch, error, attempts):
+    monkeypatch.setenv("RAYJOB_REAPER_K8S_CONN_ID", "test-ray")
+    monkeypatch.setenv("RAYJOB_REAPER_NAMESPACE", "jobs")
+    host = "https://ray.invalid"
+    fp = cancel._digest({"connection": "test-ray", "namespace": "jobs", "host": host})
+    with (
+        patch("airflow.providers.cncf.kubernetes.hooks.kubernetes.KubernetesHook") as hook,
+        patch.object(cancel, "_suspend", side_effect=error) as stop,
+        patch.object(cancel.time, "sleep") as sleep,
+    ):
+        hook.return_value.api_client.__enter__.return_value.configuration.host = host
+        with pytest.raises(type(error)):
+            cancel._cancel(identity(), fp, "operator")
+        assert stop.call_count == attempts
+        assert sleep.call_count == attempts - 1
+
+
+def test_kubernetes_http_and_tls_error_classification():
+    from kubernetes.client.exceptions import ApiException
+
+    assert cancel._retryable(ApiException(status=503))
+    assert not cancel._retryable(ApiException(status=403))
+    assert not cancel._retryable(ApiException(status=0, reason="SSLError\nbad certificate"))
