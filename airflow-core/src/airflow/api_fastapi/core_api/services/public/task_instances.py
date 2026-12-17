@@ -100,6 +100,7 @@ def _patch_task_instance_state(
     task_instance_body: BulkTaskInstanceBody | PatchTaskInstanceBody,
     data: dict,
     session: Session,
+    user: GetUserDep,
 ) -> None:
     map_index = getattr(task_instance_body, "map_index", None)
     map_indexes = None if map_index is None else [map_index]
@@ -121,6 +122,11 @@ def _patch_task_instance_state(
             status.HTTP_409_CONFLICT,
             f"Task id {task_id} is already in {data['new_state']} state",
         )
+
+    if data["new_state"] == TaskInstanceState.FAILED:
+        from airflow.api_fastapi.core_api.services.public.rayjob_cancel import cancel_failed_tasks
+
+        cancel_failed_tasks(session, updated_tis, user.get_id())
 
     for ti in updated_tis:
         try:
@@ -281,6 +287,7 @@ class BulkTaskInstanceService(BulkService[BulkTaskInstanceBody]):
         for key, _ in data.items():
             if key == "new_state":
                 _patch_task_instance_state(
+                    user=self.user,
                     task_id=task_id,
                     dag_run_id=dag_run_id,
                     dag=dag,

@@ -1156,6 +1156,79 @@ class TestListDagRunsBatch:
 
 
 class TestPatchDagRun:
+    @pytest.mark.no_setup
+    @pytest.mark.parametrize("scope", ["workflow", "node", "child"])
+    def test_manual_workflow_cancellation_scope(self, test_client, session, dag_maker, scope):
+        from airflow.api_fastapi.core_api.services.public import rayjob_cancel
+
+        with dag_maker("parent", schedule=None, start_date=START_DATE1, serialized=True):
+            EmptyOperator(task_id="run_a")
+            EmptyOperator(task_id="run_b")
+        dag_maker.create_dagrun(run_id="parent_run", state=DagRunState.RUNNING, logical_date=LOGICAL_DATE1)
+        identities = {}
+        for node in ("a", "b", "unrelated"):
+            child_id = f"child_{node}"
+            run_id = f"workflow__parent__parent_run__{node if node != 'unrelated' else 'a'}"
+            with dag_maker(child_id, schedule=None, start_date=START_DATE1, serialized=True):
+                EmptyOperator(task_id="submit_ray_job")
+            identity = identities[node] = {
+                "deployment_id": "airflow",
+                "dag_id": child_id,
+                "run_id": run_id,
+                "task_id": "submit_ray_job",
+                "map_index": -1,
+                "execution_generation": "0",
+            }
+            dag_maker.create_dagrun(
+                run_id=run_id,
+                state=DagRunState.RUNNING,
+                logical_date=LOGICAL_DATE1,
+                triggered_by=DagRunTriggeredByType.OPERATOR,
+                conf={
+                    "workflow_context": {
+                        "node_id": "a" if node == "unrelated" else node,
+                        "source_workflow_dag_id": "parent",
+                        "source_workflow_run_id": "other" if node == "unrelated" else "parent_run",
+                    },
+                    "_rayjob_recovery_targets": {
+                        '["submit_ray_job",-1]': {
+                            "execution_key": rayjob_cancel._digest(identity),
+                            "target_fingerprint": "fp",
+                        }
+                    },
+                },
+            )
+        session.commit()
+        endpoint = "/dags/parent/dagRuns/parent_run"
+        body = {"state": "failed"}
+        if scope == "node":
+            endpoint += "/taskInstances/run_a"
+            body = {"new_state": "failed"}
+        elif scope == "child":
+            endpoint = f"/dags/child_a/dagRuns/{identities['a']['run_id']}"
+        with mock.patch.object(rayjob_cancel, "_cancel", side_effect=TimeoutError) as stop:
+            response = test_client.patch(endpoint, json=body)
+            assert response.status_code == 200, response.text
+            if scope != "node":
+                assert response.json()["state"] == "failed"
+            session.expire_all()
+            target = ("child_a", identities["a"]["run_id"]) if scope == "child" else ("parent", "parent_run")
+            saved = session.scalar(select(DagRun.conf).filter_by(dag_id=target[0], run_id=target[1]))
+            assert rayjob_cancel._marked(saved, "submit_ray_job" if scope == "child" else "run_a", -1)
+            assert rayjob_cancel._marked(saved, "run_b", -1) == (scope == "workflow")
+            expected = ["a", "b"] if scope == "workflow" else ["a"]
+            assert stop.call_count == len(expected)
+            for node in expected:
+                stop.assert_any_call(identities[node], "fp", "test")
+
+    def test_manual_run_failure_cancels_rayjobs(self, test_client):
+        with mock.patch(
+            "airflow.api_fastapi.core_api.services.public.rayjob_cancel.cancel_after_commit"
+        ) as stop:
+            response = test_client.patch(f"/dags/{DAG1_ID}/dagRuns/{DAG1_RUN1_ID}", json={"state": "failed"})
+            assert response.status_code == 200
+            stop.assert_called_once_with(mock.ANY, DAG1_ID, DAG1_RUN1_ID, "test")
+
     @pytest.mark.parametrize(
         ("dag_id", "run_id", "patch_body", "response_body", "note_data"),
         [

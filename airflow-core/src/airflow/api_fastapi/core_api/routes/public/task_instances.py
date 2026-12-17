@@ -1781,6 +1781,7 @@ def patch_task_instance(
             )
 
             _patch_task_instance_state(
+                user=user,
                 task_id=task_id,
                 dag_run_id=dag_run_id,
                 dag=dag,

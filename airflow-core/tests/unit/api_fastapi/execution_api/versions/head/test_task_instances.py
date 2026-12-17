@@ -4151,6 +4151,58 @@ class TestCancelChildDagRun:
 
 
 class TestGetTaskExecutionState:
+    @pytest.mark.parametrize("scope", ["run", "node", "sibling", "rollback", "automatic"])
+    def test_manual_cancel_survives_missing_binding(self, client, session, create_task_instance, scope):
+        from airflow.api_fastapi.core_api.services.public.rayjob_cancel import _child_id, cancel_after_commit
+        from airflow.utils.types import DagRunTriggeredByType
+
+        parent = create_task_instance(
+            dag_id="parent", task_id="run_a", state=State.RUNNING, dagrun_state=DagRunState.RUNNING
+        )
+        child = create_task_instance(
+            dag_id="child",
+            task_id="submit_ray_job",
+            state=State.RUNNING,
+            dagrun_state=DagRunState.RUNNING,
+            run_id=_child_id("parent", parent.run_id, "a"),
+        )
+        child.dag_run.triggered_by = DagRunTriggeredByType.OPERATOR
+        child.dag_run.conf = {
+            "workflow_context": {
+                "source_workflow_dag_id": "parent",
+                "source_workflow_run_id": parent.run_id,
+                "node_id": "a",
+            }
+        }
+        session.commit()
+        if scope == "run":
+            cancel_after_commit(session, "child", child.run_id, "operator")
+        elif scope == "automatic":
+            parent.state = State.FAILED
+        else:
+            task = "run_b" if scope == "sibling" else "run_a"
+            cancel_after_commit(session, "parent", parent.run_id, "operator", {(task, -1)})
+        if scope == "rollback":
+            session.rollback()
+        else:
+            session.commit()
+        response = client.get(
+            "/execution/task-instances/execution-state",
+            params={"dag_id": "child", "run_id": child.run_id, "task_id": child.task_id},
+        )
+        assert response.status_code == 200
+        cancelled = scope in {"run", "node"}
+        assert response.json().get("rayjob_cancel_generation") == ("0" if cancelled else None)
+        response = client.post(
+            f"/execution/task-instances/{child.id}/claim-rayjob-execution",
+            params={
+                "source_try_number": child.try_number,
+                "execution_key": "a" * 64,
+                "target_fingerprint": "b" * 64,
+            },
+        )
+        assert response.status_code == (409 if cancelled else 204)
+
     def teardown_method(self):
         clear_db_runs()
 

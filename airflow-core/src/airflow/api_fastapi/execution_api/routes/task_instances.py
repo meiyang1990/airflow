@@ -1266,6 +1266,7 @@ def get_task_execution_state(
             TI.max_tries,
             DR.state.label("dag_run_state"),
             DR.conf.label("dag_run_conf"),
+            DR.triggered_by.label("run_trigger"),
         )
         .join(DR, (TI.dag_id == DR.dag_id) & (TI.run_id == DR.run_id))
         .where(TI.dag_id == dag_id, TI.run_id == run_id, TI.task_id == task_id, TI.map_index == map_index)
@@ -1279,6 +1280,11 @@ def get_task_execution_state(
         "dag_run_state": row.dag_run_state,
         "retry_eligible": _is_eligible_to_retry(row.state, row.try_number, row.max_tries),
     }
+    from airflow.api_fastapi.core_api.services.public.rayjob_cancel import manual_cancelled
+
+    conf = row.dag_run_conf or {}
+    if manual_cancelled(session, run_id, row.run_trigger, conf, task_id, map_index):
+        result["rayjob_cancel_generation"] = str(conf.get("execution_generation", "0"))
     # Parent state is durable compensation for a lost/early on_kill cancellation.
     # A running, successful or missing parent never grants stop authority.
     context = (row.dag_run_conf or {}).get("workflow_context")
@@ -1316,6 +1322,10 @@ def claim_rayjob_execution(
     if dr is None or dr.state != DagRunState.RUNNING:
         raise HTTPException(status.HTTP_409_CONFLICT, "DagRun is not running")
     conf = dict(dr.conf or {})
+    from airflow.api_fastapi.core_api.services.public.rayjob_cancel import manual_cancelled
+
+    if manual_cancelled(session, dr.run_id, dr.triggered_by, conf, ti.task_id, ti.map_index):
+        raise HTTPException(status.HTTP_409_CONFLICT, "RayJob execution was manually cancelled")
     bindings = dict(conf.get("_rayjob_recovery_targets") or {})
     key = json.dumps([ti.task_id, ti.map_index])
     binding = {"execution_key": execution_key, "target_fingerprint": target_fingerprint}

@@ -4065,6 +4065,37 @@ class TestGetTaskInstanceTries(TestTaskInstanceEndpoint):
 
 
 class TestPatchTaskInstance(TestTaskInstanceEndpoint):
+    @pytest.mark.parametrize("target_state", ["failed", "success"])
+    def test_rayjob_manual_failure(self, test_client, session, target_state):
+        from airflow.api_fastapi.core_api.services.public import rayjob_cancel
+
+        self.create_task_instances(session)
+        dr = session.scalar(select(DagRun).filter_by(dag_id=self.DAG_ID, run_id=self.RUN_ID))
+        identity = {
+            "deployment_id": "airflow",
+            "dag_id": self.DAG_ID,
+            "run_id": self.RUN_ID,
+            "task_id": self.TASK_ID,
+            "map_index": -1,
+            "execution_generation": "0",
+        }
+        dr.conf = {
+            "_rayjob_recovery_targets": {
+                '["print_the_context", -1]': {
+                    "execution_key": rayjob_cancel._digest(identity),
+                    "target_fingerprint": "fp",
+                }
+            }
+        }
+        session.commit()
+        with mock.patch.object(rayjob_cancel, "_cancel") as stop:
+            response = test_client.patch(self.ENDPOINT_URL, json={"new_state": target_state})
+            assert response.status_code == 200
+            if target_state == "failed":
+                stop.assert_called_once_with(identity, "fp", "test")
+            else:
+                stop.assert_not_called()
+
     ENDPOINT_URL = "/dags/example_python_operator/dagRuns/TEST_DAG_RUN_ID/taskInstances/print_the_context"
     NEW_STATE = "failed"
     DAG_ID = "example_python_operator"

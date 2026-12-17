@@ -216,6 +216,9 @@ def patch_dag_run(
                 # Not notifying on queued - only notifying on RUNNING, this is happening in scheduler
             elif attr_value == DAGRunPatchStates.FAILED:
                 set_dag_run_state_to_failed(dag=dag, run_id=dag_run.run_id, commit=True, session=session)
+                from airflow.api_fastapi.core_api.services.public.rayjob_cancel import cancel_after_commit
+
+                cancel_after_commit(session, dag_id, dag_run_id, user.get_id())
                 try:
                     get_listener_manager().hook.on_dag_run_failed(dag_run=dag_run, msg="")
                 except Exception:

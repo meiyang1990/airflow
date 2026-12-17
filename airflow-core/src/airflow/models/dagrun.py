@@ -359,6 +359,10 @@ class DagRun(Base, LoggingMixin):
         if run_after is not None:
             self.run_after = run_after
         self.start_date = start_date
+        # Only the manual failure transaction may authorize external workload cancellation.
+        if isinstance(conf, dict) and "_rayjob_manual_cancellations" in conf:
+            conf = dict(conf)
+            conf.pop("_rayjob_manual_cancellations")
         self.conf = conf or {}
         self.note = note
         if state is not None:
