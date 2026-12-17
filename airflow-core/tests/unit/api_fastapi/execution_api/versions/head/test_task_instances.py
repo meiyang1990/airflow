@@ -195,6 +195,29 @@ def fixed_dashboard_token():
 
 
 class TestRayDashboardIngestion:
+    @pytest.mark.usefixtures("fixed_dashboard_token", "_use_real_jwt_bearer")
+    @pytest.mark.parametrize("api_version", ["2026-12-10", "2026-12-12"])
+    def test_one_report_uses_one_write_slot(self, client, session, create_task_instance, api_version):
+        ti = create_task_instance(task_id="single_slot", state=State.RUNNING)
+        session.commit()
+        slots = ray_dashboard_session._write_slots
+        assert slots.acquire(blocking=False)
+        try:
+            with mock.patch.object(
+                ray_dashboard_session,
+                "_create_dashboard_session",
+                wraps=ray_dashboard_session._create_dashboard_session,
+            ) as opened:
+                response = client.post(
+                    f"/execution/task-instances/{ti.id}/ray-dashboard/ingest",
+                    headers={"Authorization": "Bearer fixed-test-token", "Airflow-API-Version": api_version},
+                    json={"try_number": ti.try_number, "sections": []},
+                )
+                assert response.status_code == 201, response.text
+                opened.assert_called_once_with()
+        finally:
+            slots.release()
+
     @pytest.mark.parametrize("streaming", [False, True])
     def test_ray_report_limit_precedes_json_parsing(self, client, monkeypatch, streaming):
         monkeypatch.setattr(execution_api_app, "RAY_REPORT_MAX_BYTES", 32)

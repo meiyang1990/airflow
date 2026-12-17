@@ -72,6 +72,21 @@ def test_execution_api_app_lifespan(client, get_execution_app):
         assert execution_app.state.lifespan_called, "Lifespan not called on Execution API app."
 
 
+def test_execution_routes_ready_before_first_request(client, get_execution_app):
+    api = client(apps="execution")
+    execution_app = get_execution_app(api)
+    with mock.patch.object(
+        execution_app, "_cadwyn_initialize", wraps=execution_app._cadwyn_initialize
+    ) as initialize:
+        with api as test_client:
+            initialize.assert_called_once_with()
+            assert test_client.get("/execution/health").status_code == 200
+            assert test_client.get("/livez").status_code == 204
+        # Re-entering the lifespan of a cached app must not append duplicate routes.
+        with api:
+            initialize.assert_called_once_with()
+
+
 @mock.patch("airflow.api_fastapi.app.init_views")
 @mock.patch("airflow.api_fastapi.app.init_plugins")
 @mock.patch("airflow.api_fastapi.app.create_task_execution_api_app")

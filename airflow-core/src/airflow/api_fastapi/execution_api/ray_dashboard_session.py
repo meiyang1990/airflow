@@ -19,11 +19,11 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from threading import BoundedSemaphore
 from typing import Annotated
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, OperationalError, TimeoutError
 from sqlalchemy.orm import Session
@@ -36,6 +36,7 @@ from airflow.utils.sqlalchemy import is_lock_not_available_error
 # Bound all telemetry reads and writes before checking out a DB connection,
 # including duplicate parameter snapshots, to reserve control-plane capacity.
 _write_slots = BoundedSemaphore(2)
+_SESSION_KEY = "airflow.ray_dashboard_session"
 
 
 def _busy() -> HTTPException:
@@ -84,7 +85,27 @@ def _create_dashboard_session() -> Generator[Session, None, None]:
                     connection.invalidate()
 
 
-def _get_ray_dashboard_session() -> Generator[Session, None, None]:
+def _get_ray_dashboard_session(request: Request) -> Generator[Session, None, None]:
+    # Cadwyn resolves dependencies again for the migrated request. Transfer
+    # transaction cleanup to its inner stack so commit and attempt validation
+    # finish before the response starts. Without a replay the outer stack owns it.
+    existing = request.scope.get(_SESSION_KEY)
+    if existing is not None:
+        session, stack = existing
+        with stack.pop_all():
+            yield session
+        return
+    with ExitStack() as stack:
+        session = stack.enter_context(_dashboard_transaction())
+        request.scope[_SESSION_KEY] = (session, stack)
+        try:
+            yield session
+        finally:
+            request.scope.pop(_SESSION_KEY, None)
+
+
+@contextmanager
+def _dashboard_transaction() -> Generator[Session, None, None]:
     if not _write_slots.acquire(blocking=False):
         raise _busy()
     try:

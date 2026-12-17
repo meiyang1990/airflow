@@ -90,6 +90,12 @@ def _jwt_generator():
 
 @svcs.fastapi.lifespan
 async def lifespan(app: FastAPI, registry: svcs.Registry):
+    # The parent enters the mounted router's lifespan directly, bypassing Cadwyn.__call__
+    # for the ASGI startup event. Build the versioned routes before serving requests so
+    # the first execution request cannot block the shared event loop (including /livez).
+    if isinstance(app, Cadwyn) and not app._cadwyn_initialized:
+        app._cadwyn_initialize()
+
     app.state.lifespan_called = True
 
     # According to svcs's docs this shouldn't be needed, but something about SubApps is odd, and we need to
