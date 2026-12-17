@@ -1,0 +1,1206 @@
+# SPDX-License-Identifier: Apache-2.0
+# Generated from airflow_dags. Regenerate the YAML body from the repository root with:
+# kubectl create configmap airflow-rayjob-cancel --from-file=plugins/rayjob_cancel_listener.py --from-file=utils/rayjob_cancel.py --from-file=utils/rayjob_recovery.py --from-file=utils/workflow_run_util.py --dry-run=client -o yaml
+apiVersion: v1
+data:
+  rayjob_cancel.py: |
+    """仅供 API Server 插件使用，沿用请求事务，在提交后停止绑定的 RayJob。"""
+
+    from __future__ import annotations
+
+    import json
+    import logging
+    import os
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from sqlalchemy import event, select
+    from sqlalchemy.orm import object_session
+
+    from .rayjob_recovery import TERMINAL, Execution, RecoveryConflict, RecoveryError, digest, execution_identity
+    from .workflow_run_util import build_workflow_child_run_id
+
+    logger = logging.getLogger(__name__)
+    _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rayjob-cancel")
+
+
+    def _bindings(run, task=None):
+        conf = run.conf if isinstance(run.conf, dict) else {}
+        bindings = conf.get("_rayjob_recovery_targets")
+        if not isinstance(bindings, dict):
+            return
+        for key, binding in bindings.items():
+            try:
+                pair = json.loads(key)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(pair, list) or len(pair) != 2 or not isinstance(binding, dict):
+                continue
+            task_id, index = pair
+            if not isinstance(task_id, str) or not task_id or type(index) is not int:
+                continue
+            if task is not None and task != (task_id, index):
+                continue
+            ti = SimpleNamespace(dag_id=run.dag_id, run_id=run.run_id, task_id=task_id, map_index=index)
+            identity = execution_identity({"ti": ti, "dag_run": run})
+            if binding.get("execution_key") == digest(identity):
+                yield identity, binding.get("target_fingerprint")
+
+
+    def _targets(session, dag_id, run_id, task):
+        from airflow.models.dagrun import DagRun
+        from airflow.models.taskinstance import TaskInstance
+        from airflow.utils.types import DagRunTriggeredByType
+
+        # 读取列而非缓存的 ORM 对象，避免遗漏并发提交的 claim。
+        columns = select(DagRun.dag_id, DagRun.run_id, DagRun.conf)
+        run = session.execute(columns.filter_by(dag_id=dag_id, run_id=run_id)).one()
+        yield from _bindings(run, task)
+        if task is None:
+            tasks = session.execute(
+                select(TaskInstance.task_id, TaskInstance.map_index)
+                .filter_by(dag_id=dag_id, run_id=run_id)
+                .where(TaskInstance.state != "success")
+            )
+        else:
+            tasks = [task]
+        nodes = {
+            build_workflow_child_run_id(dag_id, run_id, name[4:]): name[4:]
+            for name, index in tasks
+            if index == -1 and name.startswith("run_")
+        }
+        if not nodes:
+            return
+        for child in session.execute(
+            columns.where(
+                DagRun.triggered_by == DagRunTriggeredByType.OPERATOR,
+                DagRun.run_id.in_(list(nodes)),
+            )
+        ):
+            context = child.conf.get("workflow_context") if isinstance(child.conf, dict) else None
+            if (
+                isinstance(context, dict)
+                and context.get("source_workflow_dag_id") == dag_id
+                and context.get("source_workflow_run_id") == run_id
+                and context.get("node_id") == nodes[child.run_id]
+            ):
+                yield from _bindings(child)
+
+
+    def schedule(instance, task: tuple[str, int] | None) -> None:
+        """仅在当前根事务提交后调度，不向后台线程传递 Session 或 ORM 实例。"""
+        session = object_session(instance)
+        if session is None or not session.in_transaction() or session.in_nested_transaction():
+            logger.error("手动失败事件缺少可确认的 API 根事务，保留 RayJob")
+            return
+        transaction = session.get_transaction()
+        targets = list(_targets(session, instance.dag_id, instance.run_id, task))
+        if not targets:
+            return
+
+        @event.listens_for(session, "after_commit")
+        def dispatch(committed):
+            if committed.in_nested_transaction() or committed.get_transaction() is not transaction:
+                return
+            for identity, fingerprint in targets:
+                _pool.submit(_cancel, identity, fingerprint)
+
+
+    def _stop(execution: Execution) -> None:
+        record = execution.record()
+        if not record:
+            raise RecoveryError("未找到绑定的执行记录")
+        if execution.result(record):
+            return
+        job = execution.get_job()
+        if not job:
+            if record["phase"] == "CREATE_INTENT" and not record.get("cancel"):
+                # CREATE 可能已在途。CAS 写入后旧版本的提交者不能覆盖取消意图。
+                record["cancel"] = {"reason": "Airflow manual failure", "requested_at": time.time()}
+                execution.save(record)
+            raise RecoveryError("等待在途的 RayJob 创建")
+        execution.validate_job(job, record)
+        if job.get("status", {}).get("jobStatus") in TERMINAL:
+            return
+        execution.close(job, "explicit-cancel")
+        logger.info("已请求停止手动标记失败的 RayJob %s", execution.name)
+
+
+    def _cancel(identity, fingerprint):
+        # 连接和命名空间只取自部署配置，禁止从 DagRun.conf 选择集群。
+        conn_id = os.getenv("RAYJOB_REAPER_K8S_CONN_ID", "").strip() or "k8s-ray-cluster"
+        namespace = os.getenv("RAYJOB_REAPER_NAMESPACE", "").strip() or "default"
+        for attempt in range(3):
+            try:
+                from airflow.providers.cncf.kubernetes.hooks.kubernetes import KubernetesHook
+                from kubernetes import client
+
+                hook = KubernetesHook(conn_id=conn_id, client_configuration=client.Configuration())
+                with hook.api_client as api:
+                    expected = digest({"connection": conn_id, "host": api.configuration.host, "namespace": namespace})
+                    if expected != fingerprint:
+                        raise RecoveryConflict("目标集群不一致")
+                    _stop(Execution(client.CustomObjectsApi(api), client.CoreV1Api(api), namespace, identity))
+                return
+            except Exception as exc:
+                if isinstance(exc, RecoveryConflict) or attempt == 2:
+                    # 不输出可能包含连接参数或凭证的异常正文。
+                    logger.error("RayJob 停止未确认 af-ray-%s (%s)", digest(identity)[:32], type(exc).__name__)
+                    return
+                time.sleep(0.5 * (attempt + 1))
+  rayjob_cancel_listener.py: |
+    """只挂载到 Airflow API Server，使用公开 PATCH 入口发出的手动失败事件。"""
+
+    from airflow.listeners import hookimpl
+    from airflow.plugins_manager import AirflowPlugin
+    from airflow.utils.state import TaskInstanceState
+
+    from zerith_rayjob import rayjob_cancel
+
+
+    class ManualFailureListener:
+        """仅处理当前 Airflow 公共 API 的两种手动失败事件。"""
+
+        @hookimpl
+        def on_task_instance_failed(self, previous_state, task_instance, error):
+            """普通异常、超时和 Worker 退出均不授予停止权限。"""
+            manual = f"TaskInstance's state was manually set to `{TaskInstanceState.FAILED}`."
+            if previous_state is None and isinstance(error, str) and error == manual:
+                rayjob_cancel.schedule(task_instance, (task_instance.task_id, task_instance.map_index))
+
+        @hookimpl
+        def on_dag_run_failed(self, dag_run, msg):
+            """API 手动失败发送空消息，调度器失败携带原因。"""
+            if msg == "":
+                rayjob_cancel.schedule(dag_run, None)
+
+
+    class RayJobCancelPlugin(AirflowPlugin):
+        """注册手动停止监听器。"""
+
+        name = "zerith_rayjob_cancel"
+        listeners = [ManualFailureListener()]
+  rayjob_recovery.py: |
+    """RayJob 持久身份、幂等创建与跨 Airflow attempt 的恢复协议。
+
+    ConfigMap 只保存去重/结果元数据；含运行凭证的执行快照存放于独立、不可变
+    Secret。RayJob 仅以 UID 确认是原资源，不以可变元数据决定操作权限。
+    """
+
+    from __future__ import annotations
+
+    import base64
+    import copy
+    import hashlib
+    import ipaddress
+    import json
+    import logging
+    import re
+    import time
+    import urllib.request
+    import uuid
+    from dataclasses import dataclass
+    from datetime import datetime, timezone
+    from urllib.parse import quote
+    from typing import Any, Callable
+
+    logger = logging.getLogger(__name__)
+    PREFIX = "airflow.zerith.io/"
+    PROTOCOL = PREFIX + "recovery"
+    FINALIZER = PREFIX + "execution-record"
+    IDENTITY = PREFIX + "identity"
+    DIGEST = PREFIX + "plan-digest"
+    OWNER = PREFIX + "owner"
+    EPOCH = PREFIX + "epoch"
+    CLEANUP = PREFIX + "cleanup"
+    RENEWED = PREFIX + "renewed"
+    TERMINAL = {"SUCCEEDED", "FAILED", "STOPPED"}
+    ACTIVE_TI = {"running", "queued", "scheduled", "up_for_retry", "restarting", "deferred", "up_for_reschedule"}
+    TERMINAL_TI = {"failed", "success", "skipped", "upstream_failed", "removed"}
+    REQUEST_TIMEOUT = 15
+    DASHBOARD_RESPONSE_MAX_BYTES = 8 * 1024 * 1024
+    # 单环境协议身份，保持 v1 身份结构，不读取部署环境变量或 Pod 信息。
+    _SINGLE_ENVIRONMENT_ID = "airflow"
+
+
+    class RecoveryError(Exception):
+        """基础设施暂时失联，可由同代重试恢复。"""
+
+
+    class TerminalCleanupError(RecoveryError):
+        """终态已持久化后的回收接口失败，保留成功判定所需的原证据。"""
+
+        def __init__(self, record: dict):
+            super().__init__("终态资源回收未确认，交由 Reaper 继续对账")
+            self.record = copy.deepcopy(record)
+
+
+    class RecoveryConflict(RecoveryError):
+        """身份冲突、已关闭或丢失，不能通过重试创建替代计算。"""
+
+
+    class OwnershipLost(RecoveryConflict):
+        """Airflow attempt 已失效，或原 RayJob 已被替换/删除。"""
+
+
+    def canonical(value: Any) -> str:
+        """生成稳定 JSON，拒绝依赖对象 repr 的不稳定身份。"""
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+    def digest(value: Any) -> str:
+        """返回规范内容 SHA-256。"""
+        return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+    def managed(job: dict) -> bool:
+        """按保留名称或兼容标签路由旧清理器，不依赖标签保持不变。"""
+        meta = job.get("metadata", {})
+        return bool(re.fullmatch(r"af-ray-[0-9a-f]{32}", meta.get("name", ""))) or (
+            meta.get("labels", {}).get(PROTOCOL) == "v1"
+        )
+
+
+    def execution_identity(context: dict) -> dict:
+        """在单 Airflow 环境中创建与 try_number 无关的稳定逻辑键。"""
+        ti = context.get("ti") or context.get("task_instance")
+        dr = context.get("dag_run")
+        conf = getattr(dr, "conf", None) or {}
+        generation = conf.get("execution_generation", "0")
+        if not isinstance(generation, (int, str)) or isinstance(generation, bool):
+            raise RecoveryConflict("execution_generation 必须为字符串或整数")
+        result = {
+            "deployment_id": _SINGLE_ENVIRONMENT_ID,
+            "dag_id": getattr(ti, "dag_id", None),
+            "run_id": getattr(ti, "run_id", None) or getattr(dr, "run_id", None),
+            "task_id": getattr(ti, "task_id", None),
+            "map_index": getattr(ti, "map_index", -1),
+            "execution_generation": str(generation),
+        }
+        if not all(isinstance(result[k], str) and result[k] for k in ("dag_id", "run_id", "task_id")):
+            raise RecoveryConflict("缺少可验证的 Airflow 逻辑执行身份")
+        if not isinstance(result["map_index"], int):
+            raise RecoveryConflict("map_index 必须为整数")
+        return result
+
+
+    @dataclass(frozen=True)
+    class Owner:
+        """Airflow attempt/进程标识；epoch 仅用于兼容诊断输出。"""
+
+        ti_id: str
+        try_number: int
+        incarnation: str
+        epoch: int = 0
+
+        @property
+        def value(self) -> str:
+            return canonical({"ti_id": self.ti_id, "try_number": self.try_number, "incarnation": self.incarnation})
+
+        @classmethod
+        def from_context(cls, context: dict) -> Owner:
+            """每次 task callable 启动生成独立 incarnation。"""
+            ti = context.get("ti") or context.get("task_instance")
+            return cls(str(ti.id), int(ti.try_number), uuid.uuid4().hex)
+
+
+    class Execution:
+        """协调一个逻辑执行；K8s 客户端由调用者注入，方便故障注入测试。"""
+
+        def __init__(self, custom_api: Any, core_api: Any, namespace: str, identity: dict):
+            self.api = custom_api
+            self.core = core_api
+            self.namespace = namespace
+            self.identity = identity
+            self.key = digest(identity)
+            # 留出 KubeRay 派生资源名空间，完整 digest 保存在 annotations/记录中。
+            self.name = "af-ray-" + self.key[:32]
+            self.record_name = self.name + "-record"
+            self.snapshot_name = self.name + "-plan"
+
+        def get_job(self) -> dict | None:
+            """只将确认的 404 解释为不存在。"""
+            try:
+                return self.api.get_namespaced_custom_object(
+                    group="ray.io",
+                    version="v1",
+                    namespace=self.namespace,
+                    plural="rayjobs",
+                    name=self.name,
+                    _request_timeout=REQUEST_TIMEOUT,
+                )
+            except Exception as exc:
+                if getattr(exc, "status", None) == 404:
+                    return None
+                raise RecoveryError("RayJob 查询失败，保留计算") from exc
+
+        def record(self) -> dict | None:
+            """读取持久记录，包含用于条件替换的 resourceVersion。"""
+            try:
+                obj = self.core.read_namespaced_config_map(
+                    self.record_name, self.namespace, _request_timeout=REQUEST_TIMEOUT
+                )
+            except Exception as exc:
+                if getattr(exc, "status", None) == 404:
+                    return None
+                raise RecoveryError("执行记录查询失败") from exc
+            data = json.loads(obj.data["record"])
+            if data["identity"] != self.identity or data["key"] != self.key:
+                raise RecoveryConflict("执行记录身份冲突")
+            data["_rv"] = obj.metadata.resource_version
+            return data
+
+        def save(self, data: dict) -> dict:
+            """CAS 写记录；冲突交由下一次对账重算，不覆盖新结果。"""
+            value = copy.deepcopy(data)
+            rv = value.pop("_rv", None)
+            body = {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": self.record_name, "labels": {PROTOCOL: "v1"}},
+                "data": {"record": canonical(value)},
+            }
+            try:
+                if rv:
+                    body["metadata"]["resourceVersion"] = rv
+                    self.core.replace_namespaced_config_map(
+                        self.record_name, self.namespace, body, _request_timeout=REQUEST_TIMEOUT
+                    )
+                else:
+                    self.core.create_namespaced_config_map(self.namespace, body, _request_timeout=REQUEST_TIMEOUT)
+            except Exception as exc:
+                raise RecoveryError("执行记录 CAS 写入未确认，稍后查回") from exc
+            return self.record()
+
+        def initialize(self, body_factory: Callable[[], dict], input_digest: str) -> dict:
+            """先复用快照；首次构造计划并在创建 RayJob 之前持久化。"""
+            anchor_identity = {k: v for k, v in self.identity.items() if k != "execution_generation"}
+            anchor_name = "af-ray-run-" + digest(anchor_identity)[:32]
+            anchor = canonical(self.identity)
+            try:
+                self.core.create_namespaced_config_map(
+                    self.namespace,
+                    {
+                        "apiVersion": "v1",
+                        "kind": "ConfigMap",
+                        "metadata": {"name": anchor_name},
+                        "data": {"identity": anchor},
+                    },
+                    _request_timeout=REQUEST_TIMEOUT,
+                )
+            except Exception:
+                # create/409/响应丢失一律查回；拒绝同 DagRun 中修改 generation。
+                pass
+            try:
+                existing = self.core.read_namespaced_config_map(
+                    anchor_name, self.namespace, _request_timeout=REQUEST_TIMEOUT
+                )
+            except Exception as exc:
+                raise RecoveryError("运行 generation 锚点未确认") from exc
+            if existing.data.get("identity") != anchor:
+                raise RecoveryConflict("DagRun generation 已冻结；重新计算请新建 DagRun")
+            record = self.record()
+            if record:
+                if record["input_digest"] != input_digest:
+                    raise RecoveryConflict("运行输入已变化；需显式新 DagRun，不能覆盖原计算")
+                return record
+            # 不可变 Secret 可能由崩溃前的进程创建成功：必须先查回，不能覆盖。
+            try:
+                secret = self.core.read_namespaced_secret(
+                    self.snapshot_name, self.namespace, _request_timeout=REQUEST_TIMEOUT
+                )
+            except Exception as exc:
+                if getattr(exc, "status", None) != 404:
+                    raise RecoveryError("执行快照查询失败") from exc
+                body = body_factory()
+                payload = {"identity": self.identity, "input_digest": input_digest, "body": body}
+                encoded = base64.b64encode(canonical(payload).encode()).decode()
+                if len(encoded) > 900_000:
+                    raise RecoveryConflict("执行快照过大，不能写入 K8s Secret")
+                try:
+                    self.core.create_namespaced_secret(
+                        self.namespace,
+                        {
+                            "apiVersion": "v1",
+                            "kind": "Secret",
+                            "type": "Opaque",
+                            "immutable": True,
+                            "metadata": {"name": self.snapshot_name, "labels": {PROTOCOL: "v1"}},
+                            "data": {"plan": encoded},
+                        },
+                        _request_timeout=REQUEST_TIMEOUT,
+                    )
+                except Exception as create_exc:
+                    # 包括响应丢失：确认快照内容后再继续，不能另建名字。
+                    logger.warning("执行快照创建未确认，查回固定名称: %s", self.snapshot_name)
+                try:
+                    secret = self.core.read_namespaced_secret(
+                        self.snapshot_name, self.namespace, _request_timeout=REQUEST_TIMEOUT
+                    )
+                except Exception as read_exc:
+                    raise RecoveryError("执行快照创建结果未知") from read_exc
+            payload = json.loads(base64.b64decode(secret.data["plan"]))
+            if payload["identity"] != self.identity or payload["input_digest"] != input_digest:
+                raise RecoveryConflict("不可变执行快照身份或输入冲突")
+            value = {
+                "identity": self.identity,
+                "key": self.key,
+                "input_digest": input_digest,
+                "plan_digest": digest(payload["body"]),
+                "snapshot": self.snapshot_name,
+                "phase": "CREATE_INTENT",
+                "uid": None,
+                "result": None,
+            }
+            try:
+                return self.save(value)
+            except RecoveryError:
+                record = self.record()
+                if not record or record["input_digest"] != input_digest or record["plan_digest"] != value["plan_digest"]:
+                    raise
+                return record
+
+        def plan(self, record: dict) -> dict:
+            """读取原始计划，不重新渲染可变 YAML 或上报 attempt 参数。"""
+            secret = self.core.read_namespaced_secret(record["snapshot"], self.namespace, _request_timeout=REQUEST_TIMEOUT)
+            payload = json.loads(base64.b64decode(secret.data["plan"]))
+            body = payload["body"]
+            if payload["identity"] != self.identity or digest(body) != record["plan_digest"]:
+                raise RecoveryConflict("执行快照摘要不匹配")
+            return body
+
+        def validate_job(self, job: dict, record: dict) -> None:
+            """仅校验稳定名称和已绑定 UID，不比较可变标签或注解。"""
+            meta = job["metadata"]
+            if meta.get("name") != self.name or not meta.get("uid") or (
+                record["uid"] and meta["uid"] != record["uid"]
+            ):
+                raise RecoveryConflict("RayJob 名称或 UID 冲突")
+
+        def ensure_job(self, record: dict) -> dict:
+            """最多创建同一名称的一个受 finalizer 保护的对象生命周期。"""
+            job = self.get_job()
+            if job is None:
+                if record["uid"] or record["phase"] != "CREATE_INTENT":
+                    if record["uid"] and record["phase"] == "SUBMITTED":
+                        record["phase"] = "LOST"
+                        self.save(record)
+                    raise RecoveryConflict("RayJob 已丢失/关闭，禁止重建本代计算")
+                body = self.plan(record)
+                meta = body.setdefault("metadata", {})
+                meta.pop("generateName", None)
+                meta["name"] = self.name
+                meta.setdefault("labels", {})[PROTOCOL] = "v1"
+                meta.setdefault("annotations", {}).update(
+                    {
+                        IDENTITY: canonical(self.identity),
+                        DIGEST: record["plan_digest"],
+                        OWNER: "",
+                        EPOCH: "0",
+                        CLEANUP: "OPEN",
+                        RENEWED: "0",
+                    }
+                )
+                meta["finalizers"] = list(dict.fromkeys([*meta.get("finalizers", []), FINALIZER]))
+                try:
+                    self.api.create_namespaced_custom_object(
+                        group="ray.io",
+                        version="v1",
+                        namespace=self.namespace,
+                        plural="rayjobs",
+                        body=body,
+                        _request_timeout=REQUEST_TIMEOUT,
+                    )
+                except Exception as exc:
+                    logger.warning("RayJob 创建未确认，查回固定名称 %s", self.name)
+                job = self.get_job()
+                if job is None:
+                    raise RecoveryError("RayJob 创建结果未知；只允许同名重试")
+            self.validate_job(job, record)
+            if not record["uid"]:
+                record["uid"] = job["metadata"]["uid"]
+                record["phase"] = "SUBMITTED"
+                self.save(record)
+            return job
+
+        def _patch(self, job: dict, annotations: dict, *, suspend: bool = False) -> dict:
+            """仅以原 RayJob UID 为原子边界，允许所有可变元数据更新。"""
+            self.validate_job(job, self.record())
+            meta = job["metadata"]
+            ops = [{"op": "test", "path": "/metadata/uid", "value": meta["uid"]}]
+            if "annotations" not in meta:
+                ops.append({"op": "add", "path": "/metadata/annotations", "value": {}})
+            for key, value in annotations.items():
+                ops.append({"op": "add", "path": "/metadata/annotations/" + key.replace("/", "~1"), "value": value})
+            if suspend:
+                ops.append({"op": "add", "path": "/spec/suspend", "value": True})
+            try:
+                return self.api.api_client.call_api(
+                    "/apis/ray.io/v1/namespaces/{namespace}/rayjobs/{name}",
+                    "PATCH",
+                    path_params={"namespace": self.namespace, "name": self.name},
+                    body=ops,
+                    header_params={"Content-Type": "application/json-patch+json", "Accept": "application/json"},
+                    auth_settings=["BearerToken"],
+                    response_type="object",
+                    _return_http_data_only=True,
+                    _request_timeout=REQUEST_TIMEOUT,
+                )
+            except Exception as exc:
+                if getattr(exc, "status", None) in {409, 422}:
+                    latest = self.get_job()
+                    if latest is None or latest["metadata"]["uid"] != meta["uid"]:
+                        raise OwnershipLost("原 RayJob 已删除或被同名资源替换") from exc
+                    raise RecoveryError("原 RayJob 更新被拒绝，等待后续对账") from exc
+                raise RecoveryError("RayJob 更新结果未确认，保留计算并查回") from exc
+
+        def _patch_terminal(self, job: dict, annotations: dict) -> dict:
+            """持久终态授权收尾；RayJob 补丁只原子校验 UID。"""
+            record = self.record()
+            self.validate_job(job, record)
+            if (
+                self.result(record) not in TERMINAL
+                or record["result"].get("job_id") != job.get("status", {}).get("jobId")
+            ):
+                raise RecoveryConflict("没有匹配的持久终态证据，拒绝终态收尾")
+            return self._patch(job, annotations, suspend=True)
+
+        def acquire(self, owner: Owner, state_reader: Callable[[], dict]) -> Owner:
+            """经 Airflow 控制面确认当前 attempt 后跟踪原 UID 作业。"""
+            state = state_reader()
+            self.stop_if_cancelled(state)
+            if not self.is_current(owner, state):
+                raise OwnershipLost("控制面未确认调用者为当前运行 attempt")
+            job = self.get_job()
+            if not job:
+                raise OwnershipLost("接管目标已丢失")
+            record = self.record()
+            self.validate_job(job, record)
+            if record.get("cancel"):
+                raise RecoveryConflict("本代执行已有明确取消意图")
+            if record.get("phase") == "CLOSED" or job["metadata"].get("deletionTimestamp"):
+                raise RecoveryConflict("原 RayJob 已关闭或正在删除")
+            # owner/epoch 仅保留为诊断信息，不再读取或作为接管条件。
+            self._patch(job, {OWNER: owner.value, EPOCH: str(owner.try_number), RENEWED: str(time.time())})
+            return Owner(owner.ti_id, owner.try_number, owner.incarnation, owner.try_number)
+
+        def owned_job(self, owner: Owner) -> dict:
+            """兼容原调用入口，仅确认仍是记录中的 RayJob。"""
+            job = self.get_job()
+            if not job:
+                raise OwnershipLost("RayJob 已不存在")
+            self.validate_job(job, self.record())
+            return job
+
+        def renew(self, owner: Owner, state_reader: Callable[[], dict]) -> None:
+            """仅明确的人工取消允许在 attempt 失效时停止作业。"""
+            state = state_reader()
+            self.stop_if_cancelled(state)
+            if not self.is_current(owner, state):
+                raise OwnershipLost("当前 attempt 已失效")
+
+        def cancelled(self, state: dict) -> bool:
+            return (
+                state.get("rayjob_cancel_generation") == self.identity["execution_generation"]
+                and isinstance(state.get("ti_id"), str)
+                and bool(state["ti_id"])
+                and type(state.get("try_number")) is int
+                and state.get("dag_run_state") in {"queued", "running", "success", "failed"}
+            )
+
+        def stop_if_cancelled(self, state: dict) -> None:
+            if self.cancelled(state):
+                job = self.get_job()
+                record = self.record()
+                if job and record and not record.get("result") and job.get("status", {}).get("jobStatus") not in TERMINAL:
+                    self.close(job, "explicit-cancel")
+                raise RecoveryConflict("Airflow 已明确取消本代执行")
+
+        def is_current(self, owner: Owner, state: dict) -> bool:
+            """当前 TI/attempt 和父子运行都有效时，才允许继续观察或确认成功。"""
+            return (
+                not self.cancelled(state)
+                and state.get("ti_id") == owner.ti_id
+                and state.get("try_number") == owner.try_number
+                and state.get("state") == "running"
+                and state.get("dag_run_state") == "running"
+                and state.get("parent_dag_run_state") != "failed"
+            )
+
+        def can_complete_success(self, owner: Owner, state_reader: Callable[[], dict], *, record: dict | None = None) -> bool:
+            """消费持久成功证据；回收故障可用刚保存的证据，避免再次依赖故障集群 API。"""
+            if not self.is_current(owner, state_reader()):
+                return False
+            if record is None:
+                record = self.record()
+            if not record or record.get("cancel"):
+                return False
+            if record.get("closed_reason") not in {None, "ray-terminal"}:
+                return False
+            return self.result(record) == "SUCCEEDED"
+
+        def persist_result(self, job: dict) -> dict:
+            """从 CR 保存终态证据，不依赖已经回收的 RayCluster。"""
+            record = self.record()
+            self.validate_job(job, record)
+            record["uid"] = job["metadata"]["uid"]
+            status = job.get("status", {})
+            outcome = str(status.get("jobStatus", "")).upper()
+            if outcome not in TERMINAL:
+                raise RecoveryConflict("没有可验证的 Ray 终态")
+            saved = self.result(record)
+            if saved:
+                if saved != outcome or record["result"].get("job_id") != status.get("jobId"):
+                    raise RecoveryConflict("已保存终态与新观察的作业身份/终态冲突")
+                # 首次终态证据不可被重复观察刷新，保留其时间、来源和关闭墓碑。
+                return record
+            record["result"] = {
+                "uid": job["metadata"]["uid"],
+                "key": self.key,
+                "plan_digest": record["plan_digest"],
+                "status": outcome,
+                "job_id": status.get("jobId"),
+                "ended_at": status.get("endTime"),
+                "observed_at": time.time(),
+                "source": job.get("_result_source", "rayjob"),
+            }
+            if record.get("phase") != "CLOSED":
+                record["phase"] = "TERMINAL"
+            return self.save(record)
+
+        def observe_job(self, job: dict) -> dict:
+            """恢复提交器失败后冻结的状态；仅查询原集群中的原 submission ID。"""
+            # 正常运行只消费进度；资源身份校验留在接管、终态保存和清理边界。
+            status = job.get("status", {})
+            outcome = str(status.get("jobStatus", "")).upper()
+            if outcome not in TERMINAL and status.get("jobDeploymentStatus") not in {"Failed", "Complete", "Suspended"}:
+                return job
+            record = self.record()
+            self.validate_job(job, record)
+            saved = self.result(record)
+            if saved:
+                evidence = record["result"]
+                suspended = job.get("spec", {}).get("suspend")
+                if (evidence.get("job_id") != status.get("jobId") and not (suspended and not status.get("jobId"))) or (
+                    outcome in TERMINAL and outcome != saved
+                ):
+                    raise RecoveryConflict("持久结果与当前 RayJob 作业身份/终态冲突")
+                observed = copy.deepcopy(job)
+                observed.setdefault("status", {}).update(
+                    jobStatus=saved, endTime=evidence.get("ended_at"), jobId=evidence.get("job_id"),
+                )
+                observed["_result_source"] = evidence.get("source", "rayjob")
+                return observed
+            if outcome in TERMINAL or status.get("jobDeploymentStatus") not in {"Failed", "Complete"}:
+                return job
+            cluster_name, job_id = status.get("rayClusterName"), status.get("jobId")
+            if not cluster_name or not job_id:
+                raise RecoveryError("部署已结束但缺少原 RayCluster/submission ID")
+            try:
+                cluster = self.api.get_namespaced_custom_object(
+                    group="ray.io", version="v1", namespace=self.namespace,
+                    plural="rayclusters", name=cluster_name, _request_timeout=REQUEST_TIMEOUT,
+                )
+                self._validate_cluster_owner(cluster, job)
+                cluster_status = cluster.get("status", {})
+                ip = ipaddress.ip_address(cluster_status.get("head", {}).get("podIP", ""))
+                host = f"[{ip}]" if ip.version == 6 else str(ip)
+                port = int(cluster_status.get("endpoints", {}).get("dashboard", 8265))
+                if not 1 <= port <= 65535:
+                    raise ValueError("invalid Dashboard port")
+                url = f"http://{host}:{port}/api/jobs/{quote(job_id, safe='')}"
+                # 不使用环境代理，查询只发往已校验归属的原 RayCluster Head。
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(url, timeout=5) as response:
+                    payload = response.read(DASHBOARD_RESPONSE_MAX_BYTES + 1)
+                    if len(payload) > DASHBOARD_RESPONSE_MAX_BYTES:
+                        raise RecoveryError("Dashboard 响应超过 8 MiB 上限，未解析或推断作业终态")
+                    evidence = json.loads(payload)
+            except RecoveryError:
+                raise
+            except Exception as exc:
+                raise RecoveryError("原 Ray Dashboard 状态未确认，禁止推断计算失败或重提") from exc
+            if not isinstance(evidence, dict):
+                raise RecoveryError("Dashboard 返回的作业详情不是 JSON 对象")
+            if evidence.get("submission_id") != job_id:
+                raise RecoveryConflict("Dashboard submission ID 与原 RayJob 不一致")
+            actual = evidence.get("status")
+            if actual not in TERMINAL | {"PENDING", "RUNNING"}:
+                raise RecoveryError("Dashboard 返回未知作业状态")
+            observed = copy.deepcopy(job)
+            observed["status"].update(jobStatus=actual, jobDeploymentStatus="Running")
+            observed["_result_source"] = "ray-dashboard"
+            if actual in TERMINAL:
+                ended = evidence.get("end_time")
+                if not isinstance(ended, (int, float)) or isinstance(ended, bool) or ended <= 0:
+                    raise RecoveryError("Dashboard 终态缺少有效结束时间")
+                try:
+                    observed["status"]["endTime"] = datetime.fromtimestamp(ended / 1000, timezone.utc).isoformat()
+                except (ValueError, OverflowError, OSError) as exc:
+                    raise RecoveryError("Dashboard 结束时间超出可解析范围") from exc
+                # 第一份已核实的终态在返回前落盘，后续 finish/retry 不再依赖 Head 可用。
+                # 这里只保存结果；终态收尾按持久证据回收，删除保留资源 UID 前置条件。
+                self.persist_result(observed)
+            return observed
+
+        def prepare_once(self, callback: Callable[[], None]) -> None:
+            """提交前副作用只执行一次；崩溃在副作用中时拒绝自动重复。"""
+            record = self.record()
+            if record.get("prepared") == "DONE":
+                return
+            if record.get("prepared") == "STARTED":
+                raise RecoveryConflict("提交前钩子执行结果未知，需要人工核验；禁止重复副作用")
+            record["prepared"] = "STARTED"
+            self.save(record)
+            callback()
+            record = self.record()
+            record["prepared"] = "DONE"
+            self.save(record)
+
+        def result(self, record: dict) -> str | None:
+            """只接受与持久身份、计划和 UID 一致的终态。"""
+            value = record.get("result")
+            if value is None:
+                return None
+            if (
+                value.get("key") != self.key
+                or value.get("plan_digest") != record["plan_digest"]
+                or value.get("uid") != record["uid"]
+                or value.get("status") not in TERMINAL
+            ):
+                raise RecoveryConflict("持久终态证据不完整")
+            return value["status"]
+
+        def _cleanup_terminal(self, job: dict, annotations: dict, record: dict) -> None:
+            """仅将已持久终态之后的回收接口故障与业务结果隔离；授权冲突仍拒绝。"""
+            try:
+                if not job.get("spec", {}).get("suspend"):
+                    job = self._patch_terminal(job, annotations)
+                self.release_terminal_cluster(job)
+            except RecoveryConflict:
+                raise
+            except RecoveryError as exc:
+                raise TerminalCleanupError(record) from exc
+
+        def finish(self, owner: Owner) -> str:
+            """按已确认终态幂等回收，不再要求观察者持有运行期所有权。"""
+            job = self.get_job()
+            if job is None:
+                outcome = self.result(self.record())
+                if outcome:
+                    return outcome
+                raise RecoveryError("RayJob 已不存在且未保存终态")
+            job = self.observe_job(job)
+            if str(job.get("status", {}).get("jobStatus", "")).upper() not in TERMINAL:
+                # 非终态不能用于释放计算；persist_result 会拒绝缺少终态的请求。
+                self.owned_job(owner)
+            result = self.persist_result(job)
+            self._cleanup_terminal(job, {CLEANUP: "CLOSED", PREFIX + "close-reason": "ray-terminal"}, result)
+            return result["result"]["status"]
+
+        def finish_observed_terminal(
+            self, owner: Owner, state_reader: Callable[[], dict], *, preserve_failed: bool = False,
+        ) -> str | None:
+            """恢复已完成计算并幂等清理；终态收尾不依赖 attempt/owner/epoch。"""
+            job = self.get_job()
+            if job is None:
+                return self.result(self.record())
+            job = self.observe_job(job)
+            result = self.persist_result(job)
+            outcome = result["result"]["status"]
+            if preserve_failed and outcome != "SUCCEEDED" and not result.get("cancel"):
+                return outcome
+            self._cleanup_terminal(job, {CLEANUP: "CLOSED", PREFIX + "close-reason": "ray-terminal"}, result)
+            return outcome
+
+        def release_terminal_cluster(self, job: dict) -> None:
+            """关闭且保存终态后释放计算；KubeRay 1.1 不暂停 Complete 资源。"""
+            record = self.record()
+            self.validate_job(job, record)
+            if (
+                self.result(record) not in TERMINAL
+                or record["result"].get("job_id") != job.get("status", {}).get("jobId")
+            ):
+                raise RecoveryConflict("没有已关闭且持久化的终态，拒绝释放集群")
+            self.release_closed_cluster(job)
+
+        def _validate_cluster_owner(self, cluster: dict, job: dict) -> None:
+            if not any(
+                ref.get("apiVersion") == "ray.io/v1"
+                and ref.get("kind") == "RayJob"
+                and ref.get("name") == self.name
+                and ref.get("uid") == job["metadata"]["uid"]
+                and ref.get("controller") is True
+                for ref in cluster["metadata"].get("ownerReferences", [])
+            ):
+                raise RecoveryConflict("RayCluster 不属于当前 RayJob UID，拒绝删除")
+
+        def release_closed_cluster(self, job: dict) -> None:
+            """持久关闭后主动释放计算，不依赖 KubeRay 对 Failed 的 suspend 支持。"""
+            record = self.record()
+            self.validate_job(job, record)
+            terminal = self.result(record)
+            closed = (
+                record.get("phase") == "CLOSED"
+                and isinstance(record.get("closed_reason"), str)
+                and bool(record["closed_reason"])
+            )
+            if not (terminal or closed):
+                raise RecoveryConflict("缺少持久终态或授权关闭墓碑，拒绝释放集群")
+            if terminal and record["result"].get("job_id") != job.get("status", {}).get("jobId"):
+                raise RecoveryConflict("持久终态属于其他 submission ID，拒绝释放集群")
+            name = job.get("status", {}).get("rayClusterName")
+            if not name:
+                return
+            try:
+                cluster = self.api.get_namespaced_custom_object(
+                    group="ray.io", version="v1", namespace=self.namespace,
+                    plural="rayclusters", name=name, _request_timeout=REQUEST_TIMEOUT,
+                )
+                meta = cluster["metadata"]
+                self._validate_cluster_owner(cluster, job)
+                if meta.get("deletionTimestamp"):
+                    return
+                self.api.delete_namespaced_custom_object(
+                    group="ray.io", version="v1", namespace=self.namespace,
+                    plural="rayclusters", name=name,
+                    body={"preconditions": {"uid": meta["uid"], "resourceVersion": meta["resourceVersion"]}},
+                    _request_timeout=REQUEST_TIMEOUT,
+                )
+                logger.info("[rayjob_recovery] 已请求释放已关闭执行的 RayCluster: %s，保留 RayJob 记录", name)
+            except RecoveryConflict:
+                raise
+            except Exception as exc:
+                if getattr(exc, "status", None) != 404:
+                    raise RecoveryError("终态 RayCluster 释放未确认，等待下一轮对账") from exc
+
+        def close(self, job: dict, reason: str) -> None:
+            """按已确认取消或孤儿授权关闭原 UID 作业。"""
+            record = self.record()
+            self.validate_job(job, record)
+            if not record["uid"]:
+                # 创建成功、回写 UID 前 Worker 退出。只允许认领当前执行的原始创建计划。
+                meta = job["metadata"]
+                annotations = meta.get("annotations", {})
+                if (
+                    record["phase"] != "CREATE_INTENT"
+                    or FINALIZER not in meta.get("finalizers", [])
+                    or annotations.get(IDENTITY) != canonical(self.identity)
+                    or annotations.get(DIGEST) != record["plan_digest"]
+                ):
+                    raise RecoveryConflict("无法确认未绑定 RayJob 的创建计划")
+                record["uid"] = meta["uid"]
+            if reason == "explicit-cancel":
+                record.setdefault("cancel", {"reason": "Airflow manual failure", "requested_at": time.time()})
+            # 停止意图先持久化；补丁超时或响应丢失时依靠记录补清，不信任注解。
+            record["phase"] = "CLOSED"
+            record.setdefault("closed_reason", reason)
+            record.setdefault("closed_at", time.time())
+            self.save(record)
+            job = self._patch(job, {CLEANUP: "CLOSED", PREFIX + "close-reason": reason}, suspend=True)
+            self.release_closed_cluster(job)
+
+        def resources_gone(self, job: dict) -> bool:
+            """集群 404 后仍确认关联 Pod 已退出，不能只凭 suspend 请求成功。"""
+            cluster = job.get("status", {}).get("rayClusterName")
+            if not cluster:
+                return True
+            try:
+                self.api.get_namespaced_custom_object(
+                    group="ray.io",
+                    version="v1",
+                    namespace=self.namespace,
+                    plural="rayclusters",
+                    name=cluster,
+                    _request_timeout=REQUEST_TIMEOUT,
+                )
+                return False
+            except Exception as exc:
+                if getattr(exc, "status", None) != 404:
+                    raise RecoveryError("尚未确认集群释放") from exc
+            continuation = None
+            while True:
+                pods = self.core.list_namespaced_pod(
+                    self.namespace,
+                    label_selector=f"ray.io/cluster={cluster}",
+                    limit=200,
+                    _continue=continuation,
+                    _request_timeout=REQUEST_TIMEOUT,
+                )
+                if any(getattr(pod.status, "phase", None) not in {"Succeeded", "Failed"} for pod in pods.items):
+                    return False
+                continuation = getattr(pods.metadata, "_continue", None)
+                if not continuation:
+                    return True
+
+        def reconcile(
+            self,
+            state_reader: Callable[[], dict],
+            *,
+            now: float,
+            window: int,
+            retention: int,
+            round_id: str,
+            preserve_failed: bool = False,
+        ) -> str:
+            """一轮对账；两轮确认后关闭，UNKNOWN 永不触发破坏性动作。"""
+            record = self.record()
+            job = self.get_job()
+            if not record or not job:
+                return "lost"
+            self.validate_job(job, record)
+            if record.get("phase") != "CLOSED":
+                try:
+                    job = self.observe_job(job)
+                    record = self.record()
+                except RecoveryConflict:
+                    raise
+                except RecoveryError:
+                    logger.warning("[rayjob_recovery] 原 Dashboard 暂不可用，仅按控制面授权对账: %s", self.name)
+            outcome = str(job.get("status", {}).get("jobStatus", "")).upper()
+            outcome = self.result(record) or outcome
+            if outcome in TERMINAL:
+                if preserve_failed and outcome != "SUCCEEDED" and not record.get("cancel"):
+                    return "preserved"
+                record = self.persist_result(job) if not record.get("result") else record
+                # 已暂停的作业无需重复提交补丁；仍补清尚未释放的集群。
+                if not job.get("spec", {}).get("suspend"):
+                    job = self._patch_terminal(job, {CLEANUP: "CLOSED", PREFIX + "close-reason": "ray-terminal"})
+                self.release_terminal_cluster(job)
+                if not self.resources_gone(job):
+                    return "closing"
+                if now - record["result"]["observed_at"] >= retention:
+                    return "deleted" if self.delete_terminal(job, record) else "deleting"
+                return "terminal"
+            if record.get("phase") == "CLOSED":
+                # CLOSED 是已提交的授权，不因 TI 被删除或 API 离线而失效；
+                # 授权只读取持久关闭墓碑；RayJob 元数据更新不会改变授权。
+                record["phase"] = "CLOSED"
+                record.setdefault("closed_at", now)
+                record = self.save(record)
+                if not job.get("spec", {}).get("suspend"):
+                    job = self._patch(job, {CLEANUP: "CLOSED", PREFIX + "close-reason": record["closed_reason"]}, suspend=True)
+                self.release_closed_cluster(job)
+                # suspend 请求成功不等于资源已释放。
+                if not self.resources_gone(job):
+                    return "closing"
+                if now - record["closed_at"] >= retention:
+                    return "deleted" if self.delete_terminal(job, record) else "deleting"
+                return "closed"
+            # 首次关闭仍须验证 API 可用；查询失败不能产生新的停止授权。
+            state = state_reader()
+            if (
+                not state
+                or not isinstance(state.get("ti_id"), str)
+                or not state["ti_id"]
+                or not isinstance(state.get("try_number"), int)
+                or state.get("dag_run_state") not in {"queued", "running", "success", "failed"}
+            ):
+                return "unknown"
+            if record.get("cancel") or self.cancelled(state):
+                self.close(job, "explicit-cancel")
+                return "closing"
+            run_ended = state.get("dag_run_state") == "failed" or state.get("parent_dag_run_state") == "failed"
+            # Clear 的 None 状态不是未知身份：明确取消已在上面处理；普通 Clear 仍保留。
+            if state.get("state") not in ACTIVE_TI | TERMINAL_TI and not run_ended:
+                return "unknown"
+            if state["state"] in ACTIVE_TI and not run_ended:
+                if record.pop("orphan", None) is not None:
+                    self.save(record)
+                return "active"
+            observation = {
+                "ti_id": state["ti_id"],
+                "try_number": state["try_number"],
+                "dag_run_state": state.get("dag_run_state"),
+                "parent_dag_run_state": state.get("parent_dag_run_state"),
+            }
+            candidate = record.get("orphan")
+            if not candidate or candidate["observation"] != observation:
+                record["orphan"] = {"observation": observation, "since": now, "round": round_id}
+                self.save(record)
+                return "grace"
+            if preserve_failed or now - candidate["since"] < window or candidate["round"] == round_id:
+                return "grace"
+            # 停止授权来自最新 Airflow 控制面状态，不依赖 RayJob 可变元数据。
+            latest = state_reader()
+            if latest != state or (
+                latest.get("state") not in TERMINAL_TI
+                and latest.get("dag_run_state") != "failed"
+                and latest.get("parent_dag_run_state") != "failed"
+            ):
+                return "changed"
+            self.close(job, "recovery-window-exhausted")
+            return "closing"
+
+        def delete_terminal(self, job: dict, record: dict) -> bool:
+            """墓碑先持久化，保留其他 finalizer，仅使用 UID 前置条件删除。"""
+            if not record.get("result") and record["phase"] != "CLOSED":
+                raise RecoveryConflict("无结果或关闭墓碑，拒绝删除")
+            self.validate_job(job, record)
+            meta = job["metadata"]
+            # 删除只针对记录绑定的 UID，运行状态依据持久终态或关闭墓碑。
+            if not job.get("spec", {}).get("suspend"):
+                job = self._patch(job, {CLEANUP: "CLOSED"}, suspend=True)
+                meta = job["metadata"]
+            if not self.resources_gone(job):
+                logger.warning("[rayjob_recovery] 等待 RayCluster/Pod 释放，暂不删除 CR: %s", self.name)
+                return False
+            self.api.delete_namespaced_custom_object(
+                group="ray.io",
+                version="v1",
+                namespace=self.namespace,
+                plural="rayjobs",
+                name=self.name,
+                body={"preconditions": {"uid": meta["uid"]}},
+                _request_timeout=REQUEST_TIMEOUT,
+            )
+            deleting = self.get_job()
+            if not deleting:
+                return True
+            meta = deleting["metadata"]
+            ops = [{"op": "test", "path": "/metadata/uid", "value": record["uid"]}]
+            # 按元素移除自己的 finalizer，不整列覆盖其他控制器的并发写入。
+            for index in reversed(range(len(meta.get("finalizers", [])))):
+                if meta["finalizers"][index] == FINALIZER:
+                    path = f"/metadata/finalizers/{index}"
+                    ops.extend([
+                        {"op": "test", "path": path, "value": FINALIZER},
+                        {"op": "remove", "path": path},
+                    ])
+            self.api.api_client.call_api(
+                "/apis/ray.io/v1/namespaces/{namespace}/rayjobs/{name}",
+                "PATCH",
+                path_params={"namespace": self.namespace, "name": self.name},
+                body=ops,
+                header_params={"Content-Type": "application/json-patch+json"},
+                auth_settings=["BearerToken"],
+                response_type="object",
+                _return_http_data_only=True,
+                _request_timeout=REQUEST_TIMEOUT,
+            )
+            removed = self.get_job() is None
+            if not removed:
+                logger.warning("[rayjob_recovery] RayJob 删除/finalizer 尚未完成: %s", self.name)
+            return removed
+
+
+    def sdk_state_reader(ti: Any, identity: dict) -> Callable[[], dict]:
+        """只使用 Task SDK，不提供 ORM 或数据库回退。"""
+        method = getattr(ti, "get_task_execution_state", None)
+        if not callable(method):
+            raise RecoveryConflict("当前 Task SDK 缺少 get_task_execution_state；请先部署配套 Airflow/SDK")
+
+        def read() -> dict:
+            try:
+                return method(
+                    dag_id=identity["dag_id"],
+                    run_id=identity["run_id"],
+                    task_id=identity["task_id"],
+                    map_index=identity["map_index"],
+                )
+            except Exception as exc:
+                raise RecoveryError("Airflow Execution API 不可用，保留 RayJob") from exc
+
+        return read
+
+
+    def reconcile_namespace(custom_api: Any, namespace: str, *, context: dict, retention: int) -> dict:
+        """分页对账单环境的新协议资源，逐资源失败隔离，不使用数据库直连。"""
+        from kubernetes import client
+        from utils.common_constants import RAYJOB_RECOVERY_WINDOW_SECONDS
+        from utils.rayjob_util import _list_namespaced_custom_objects_paginated, _should_skip_reaper_for_rayjob_name
+
+        counts: dict[str, int] = {}
+        round_id = uuid.uuid4().hex
+        for job in _list_namespaced_custom_objects_paginated(custom_api, namespace=namespace, plural="rayjobs"):
+            try:
+                core = client.CoreV1Api(custom_api.api_client)
+                try:
+                    saved = core.read_namespaced_config_map(
+                        job["metadata"]["name"] + "-record", namespace, _request_timeout=REQUEST_TIMEOUT,
+                    )
+                except Exception as exc:
+                    if getattr(exc, "status", None) == 404:
+                        continue
+                    raise
+                identity = json.loads(saved.data["record"])["identity"]
+                if identity.get("deployment_id") != _SINGLE_ENVIRONMENT_ID:
+                    logger.warning("跳过非当前单环境协议身份的 RayJob: %s", job["metadata"]["name"])
+                    continue
+                execution = Execution(custom_api, core, namespace, identity)
+                if execution.name != job["metadata"]["name"]:
+                    raise RecoveryConflict("协议资源名称与完整身份不匹配")
+                ti = context.get("ti") or context.get("task_instance")
+                result = execution.reconcile(
+                    sdk_state_reader(ti, identity),
+                    now=time.time(),
+                    window=RAYJOB_RECOVERY_WINDOW_SECONDS,
+                    retention=retention,
+                    round_id=round_id,
+                    preserve_failed=_should_skip_reaper_for_rayjob_name(identity["dag_id"].replace("_", "-")),
+                )
+            except Exception as exc:
+                result = "unknown"
+                logger.warning("[rayjob_recovery] 对账未确认，保留 %s: %s", job["metadata"]["name"], type(exc).__name__)
+            counts[result] = counts.get(result, 0) + 1
+        logger.info("[rayjob_recovery] 对账摘要: %s", counts)
+        return counts
+
+
+    def main() -> None:
+        """以操作者现有 kubeconfig 权限写入取消意图，交给 Reaper 收敛。"""
+        import argparse
+        import getpass
+        from kubernetes import client, config
+
+        parser = argparse.ArgumentParser(description="请求关闭一个恢复协议 RayJob，不绕过原子清理")
+        parser.add_argument("command", choices=["cancel"])
+        parser.add_argument("--namespace", required=True)
+        parser.add_argument("--name", required=True)
+        parser.add_argument("--reason", required=True)
+        args = parser.parse_args()
+        config.load_kube_config()
+        api = client.CustomObjectsApi()
+        job = api.get_namespaced_custom_object(
+            group="ray.io",
+            version="v1",
+            namespace=args.namespace,
+            plural="rayjobs",
+            name=args.name,
+            _request_timeout=REQUEST_TIMEOUT,
+        )
+        core = client.CoreV1Api(api.api_client)
+        saved = core.read_namespaced_config_map(args.name + "-record", args.namespace, _request_timeout=REQUEST_TIMEOUT)
+        execution = Execution(api, core, args.namespace, json.loads(saved.data["record"])["identity"])
+        if execution.name != args.name:
+            raise RecoveryConflict("对象身份不匹配")
+        record = execution.record()
+        execution.validate_job(job, record)
+        record["cancel"] = {"requested_by": getpass.getuser(), "reason": args.reason, "requested_at": time.time()}
+        execution.save(record)
+        print(f"已记录取消意图: {args.namespace}/{args.name}；等待 Reaper 确认释放")
+
+
+    if __name__ == "__main__":
+        main()
+  workflow_run_util.py: |
+    """Shared Workflow child run identity."""
+
+    import hashlib
+
+
+    WORKFLOW_CHILD_RUN_PREFIX = "workflow__"
+
+
+    def build_workflow_child_run_id(dag_id: str, workflow_run_id: str, node_id: str) -> str:
+        """Generate the same bounded identifier for triggering and identifying a child run."""
+        raw = f"{WORKFLOW_CHILD_RUN_PREFIX}{dag_id}__{workflow_run_id}__{node_id}"
+        max_length = 250
+        if len(raw) <= max_length:
+            return raw
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        return f"{raw[: max_length - len(digest) - 2]}__{digest}"
+kind: ConfigMap
+metadata:
+  name: airflow-rayjob-cancel

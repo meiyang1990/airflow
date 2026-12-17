@@ -17,6 +17,11 @@
 # specific language governing permissions and limitations
 # under the License.
 
+# Also support "sh docs/deploy-baidu-k8s-oneclick.sh ..." on hosts using dash.
+if [ -z "${BASH_VERSION:-}" ]; then
+    exec bash "$0" "$@"
+fi
+
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,6 +36,8 @@ Required:
                    ccr-2owfeef4-pub.cnc.bj.baidubce.com/airflow/airflow:3.2.1-source-20260920183823
 
 Target Kubernetes context: baidu-common-service (independent of the current context).
+Creates airflow-rayjob-cancel if missing and checks its four plugin files before Helm upgrade.
+Existing ConfigMap contents are preserved.
 
 Optional environment variables:
   NAMESPACE                 Kubernetes namespace. Default: bigdata
@@ -79,6 +86,31 @@ apply_manifest_in_namespace() {
     fi
 
     sed "s/namespace: bigdata/namespace: ${NAMESPACE}/" "${manifest}" | kubectl --context "${KUBE_CONTEXT}" apply -f -
+}
+
+ensure_rayjob_cancel_configmap() {
+    local name="airflow-rayjob-cancel"
+    local manifest="${REPO_ROOT}/deploy/helm/airflow-rayjob-cancel-configmap.yaml"
+    local kube=(kubectl --context "${KUBE_CONTEXT}" -n "${NAMESPACE}")
+    local existing keys key
+
+    # Only a confirmed NotFound permits creation. RBAC and network errors must stop deployment.
+    existing="$("${kube[@]}" get configmap "${name}" --ignore-not-found -o name)"
+    if [[ -z "${existing}" ]]; then
+        echo "Creating ConfigMap ${NAMESPACE}/${name} from ${manifest}"
+        "${kube[@]}" create -f "${manifest}"
+    else
+        echo "ConfigMap ${NAMESPACE}/${name} already exists, preserving its contents."
+    fi
+
+    keys="$("${kube[@]}" get configmap "${name}" -o 'go-template={{range $key,$value := .data}}{{if $value}}{{println $key}}{{end}}{{end}}')"
+    for key in rayjob_cancel_listener.py rayjob_cancel.py rayjob_recovery.py workflow_run_util.py; do
+        if ! grep -Fxq "${key}" <<< "${keys}"; then
+            echo "ConfigMap ${NAMESPACE}/${name} has a missing or empty file: ${key}" >&2
+            exit 1
+        fi
+    done
+    echo "Verified all four plugin files in ConfigMap ${NAMESPACE}/${name}."
 }
 
 parse_airflow_image() {
@@ -181,6 +213,8 @@ fi
 if [[ "${SKIP_DEPENDENCY_BUILD}" != "true" ]]; then
     helm dependency build "${CHART_DIR}"
 fi
+
+ensure_rayjob_cancel_configmap
 
 # Keep Helm 4 compatible with releases created by earlier Helm versions.
 # The chart has existing client-side managed resources, so do not switch

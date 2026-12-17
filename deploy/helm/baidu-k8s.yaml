@@ -2423,11 +2423,32 @@ apiServer:
     - name: openmetadata-generated-configs
       persistentVolumeClaim:
         claimName: airflow-openmetadata-configs
+    # Create this ConfigMap from airflow_dags before upgrading the release.
+    - name: rayjob-cancel
+      configMap:
+        name: airflow-rayjob-cancel
+        items:
+          - key: rayjob_cancel_listener.py
+            path: rayjob_cancel_listener.py
+          - key: rayjob_cancel.py
+            path: zerith_rayjob/rayjob_cancel.py
+          - key: rayjob_recovery.py
+            path: zerith_rayjob/rayjob_recovery.py
+          - key: workflow_run_util.py
+            path: zerith_rayjob/workflow_run_util.py
   extraVolumeMounts:
     - name: dags
       mountPath: /opt/airflow/dags
     - name: openmetadata-generated-configs
       mountPath: /opt/airflow/dag_generated_configs
+    - name: rayjob-cancel
+      mountPath: /opt/airflow/plugins/rayjob_cancel_listener.py
+      subPath: rayjob_cancel_listener.py
+      readOnly: true
+    - name: rayjob-cancel
+      mountPath: /opt/airflow/config/zerith_rayjob
+      subPath: zerith_rayjob
+      readOnly: true
   # It can be templated like in the following example:
   #  extraVolumes:
   #    - name: my-templated-extra-volume
