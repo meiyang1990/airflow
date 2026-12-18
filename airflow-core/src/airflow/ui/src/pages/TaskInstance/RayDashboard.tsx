@@ -400,6 +400,9 @@ const getProgressState = (payload: JsonRecord): { color: string; label: string }
   if (Object.keys(payload).length === 0) {
     return { color: "gray.600", label: "正在初始化，尚无可计量的处理进度" };
   }
+  if (payload.total_known === false) {
+    return { color: "blue.600", label: "正在读取输入，尚未确定总量" };
+  }
   if (payload.eta_seconds === null || payload.eta_seconds === undefined) {
     return { color: "orange.600", label: "正在建立 ETA 样本；不会在初始化阶段给出估算" };
   }
@@ -430,6 +433,7 @@ const getStageProgressPercent = (stage: JsonRecord): number | undefined => {
   const totalUnits = stage.total_units;
 
   if (
+    stage.total_known === false ||
     typeof processedUnits !== "number" ||
     !Number.isFinite(processedUnits) ||
     processedUnits < 0 ||
@@ -447,6 +451,16 @@ const formatStageProgressPercent = (stage: JsonRecord): string => {
   const percent = getStageProgressPercent(stage);
 
   return percent === undefined ? "—" : `${formatDecimal(percent)}%`;
+};
+
+const formatProgressCounts = (data: JsonRecord): string => {
+  const processed = formatValue(data.processed_units);
+  const total = formatValue(data.total_units);
+  const unit = formatValue(data.unit_type);
+
+  return data.total_known === false
+    ? `${processed} processed · ${total} ${unit} discovered`
+    : `${processed} / ${total} ${unit}`;
 };
 
 const formatStageLabel = (stage: JsonRecord): string =>
@@ -1947,7 +1961,9 @@ export const RayDashboard = () => {
         );
 
         rows.push(...data.snapshots);
-        if (!data.snapshots.length || rows.length >= data.total_entries) {break;}
+        if (!data.snapshots.length || rows.length >= data.total_entries) {
+          break;
+        }
       }
 
       return { snapshots: rows };
@@ -2062,13 +2078,17 @@ export const RayDashboard = () => {
   const peakTaskRows = getPeakRowsFromSnapshots(allSnapshots, "tasks");
   const jobRows = getJobRows(dashboard, snapshotBySection.jobs?.payload);
   const progressPayload = getProgressPayload(snapshotBySection.progress?.payload);
-  const stageSummaries = getStageSummaries(progressPayload);
+  const stageSummaries = getStageSummaries(progressPayload).map((stage) =>
+    progressPayload.total_known === false && stage.phase !== "completed"
+      ? { ...stage, total_known: false }
+      : stage,
+  );
   const singleStage = stageSummaries.length === 1 ? stageSummaries[0] : undefined;
   const hasMultipleStages = stageSummaries.length > 1;
   const progressActors = Array.isArray(progressPayload.actor_summaries)
     ? progressPayload.actor_summaries.filter(isRecord)
     : [];
-  const terminalFailure = isFailedStatus(dashboard.status);
+  const terminalFailure = isFailedStatus(dashboard.status) || progressPayload.phase === "failed";
   const progressState = terminalFailure
     ? { color: "red.600", label: "Ray 任务已失败；进度已停止在最后一次上报值" }
     : getProgressState(progressPayload);
@@ -2400,7 +2420,7 @@ export const RayDashboard = () => {
                       ? hasMultipleStages
                         ? `${stageSummaries.length} stages`
                         : "No stage progress reported"
-                      : `${formatStageLabel(singleStage)} · ${formatValue(singleStage.processed_units)} / ${formatValue(singleStage.total_units)} ${formatValue(singleStage.unit_type)}`}
+                      : `${formatStageLabel(singleStage)} · ${formatProgressCounts(singleStage)}`}
                   </Text>
                   <OverviewLink onClick={() => setSelectedSection("progress")}>
                     View execution progress
@@ -2674,8 +2694,7 @@ export const RayDashboard = () => {
                             <Box bg={RAY_COLORS.blue} h="100%" w={`${stagePercent ?? 0}%`} />
                           </Box>
                           <Text color={RAY_COLORS.muted} fontSize="13px" mt={2}>
-                            {formatValue(stage.processed_units)} / {formatValue(stage.total_units)}{" "}
-                            {formatValue(stage.unit_type)} · {formatValue(stage.phase)}
+                            {formatProgressCounts(stage)} · {formatValue(stage.phase)}
                           </Text>
                         </Box>
                       );
@@ -2689,21 +2708,27 @@ export const RayDashboard = () => {
                       value={singleStage === undefined ? "—" : formatStageProgressPercent(singleStage)}
                     />
                   ) : undefined}
-                  <SummaryCard
-                    label="Completed"
-                    value={`${formatValue(progressPayload.processed_units)} / ${formatValue(progressPayload.total_units)} ${formatValue(progressPayload.unit_type)}`}
-                  />
+                  <SummaryCard label="Completed" value={formatProgressCounts(progressPayload)} />
+                  <SummaryCard label="Failed units" value={formatValue(progressPayload.failed_units)} />
                   <SummaryCard
                     label="Throughput"
                     value={`${formatValue(progressPayload.throughput_per_minute)} / min`}
                   />
                   <SummaryCard
                     label="Estimated remaining"
-                    value={formatProgressEta(progressPayload.eta_seconds)}
+                    value={
+                      terminalFailure || progressPayload.total_known === false
+                        ? "—"
+                        : formatProgressEta(progressPayload.eta_seconds)
+                    }
                   />
                   <SummaryCard
                     label="Estimated completion"
-                    value={formatEstimatedCompletion(progressPayload.estimated_completion_at)}
+                    value={
+                      terminalFailure || progressPayload.total_known === false
+                        ? "—"
+                        : formatEstimatedCompletion(progressPayload.estimated_completion_at)
+                    }
                   />
                 </SimpleGrid>
                 <Text color={RAY_COLORS.muted} fontSize="13px" mt={4}>
@@ -2722,7 +2747,13 @@ export const RayDashboard = () => {
                   />
                   <SummaryCard
                     label="Finalization"
-                    value={progressPayload.phase === "completed" ? "Complete" : "Pending"}
+                    value={
+                      terminalFailure
+                        ? "Stopped"
+                        : progressPayload.phase === "completed"
+                          ? "Complete"
+                          : "Pending"
+                    }
                   />
                 </SimpleGrid>
                 <Text color={RAY_COLORS.muted} fontSize="13px" mt={3}>

@@ -491,6 +491,62 @@ describe("RayDashboard", () => {
     expect(screen.getByText(/Actor 0/u)).toBeInTheDocument();
   });
 
+  it("keeps discovered file counts without a percentage while streaming", async () => {
+    currentProgressPayload = {
+      failed_units: 4,
+      phase: "processing",
+      processed_units: 80,
+      stage_summaries: [
+        {
+          phase: "processing",
+          processed_units: 80,
+          stage_name: "extract",
+          stage_position: 1,
+          total_units: 100,
+          unit_type: "files",
+        },
+      ],
+      total_known: false,
+      total_units: 100,
+      unit_type: "files",
+    };
+    render(
+      <Wrapper>
+        <RayDashboard />
+      </Wrapper>,
+    );
+
+    expect(
+      await screen.findByText(/Stage 1: extract · 80 processed · 100 files discovered/u),
+    ).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: /Progress/u }));
+    expect(await screen.findByText("80 processed · 100 files discovered")).toBeInTheDocument();
+    expect(screen.queryByText("80%")).not.toBeInTheDocument();
+    expect(screen.getByText("正在读取输入，尚未确定总量")).toBeInTheDocument();
+  });
+
+  it("shows cumulative failures even when terminal progress has no actors", async () => {
+    currentProgressPayload = {
+      actor_summaries: [],
+      failed_units: 253_235,
+      phase: "failed",
+      processed_units: 253_235,
+      total_known: true,
+      total_units: 253_235,
+      unit_type: "files",
+    };
+    render(
+      <Wrapper>
+        <RayDashboard />
+      </Wrapper>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /Progress/u }));
+    expect(await screen.findByText("Failed units")).toBeInTheDocument();
+    expect(screen.getByText((253_235).toLocaleString())).toBeInTheDocument();
+    expect(screen.getByText("Failed")).toBeInTheDocument();
+  });
+
   it("calculates single-stage progress from stage counts instead of pipeline_percent", async () => {
     currentProgressPayload = {
       pipeline_percent: 0,
