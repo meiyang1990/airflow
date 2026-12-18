@@ -28,6 +28,8 @@ AIRFLOW_VERSION="${AIRFLOW_VERSION:-3.2.1}"
 AIRFLOW_PYTHON_VERSION="${AIRFLOW_PYTHON_VERSION:-3.13.13}"
 PLATFORM="${PLATFORM:-linux/amd64}"
 PUSH_IMAGE="${PUSH_IMAGE:-true}"
+# Override the upstream syntax directive for CCR builds only.
+DOCKERFILE_FRONTEND="${DOCKERFILE_FRONTEND:-ccr-2owfeef4-pub.cnc.bj.baidubce.com/airflow/dockerfile:1.4@sha256:9ba7531bd80fb0a858632727cf7a112fbfd19b17e94c4e84ced81e24ef1a0dbc}"
 USE_CHINA_APT_MIRROR="${USE_CHINA_APT_MIRROR:-true}"
 # Build using the host's Docker context (for example Colima). The deployment
 # image does not need a Docker CLI or the Docker CE APT repository.
@@ -81,7 +83,8 @@ disable-pip-version-check = true
 EOF
 }
 
-trap cleanup_generated_pip_conf EXIT
+BUILD_LOG="$(mktemp)"
+trap 'rm -f "${BUILD_LOG}"; cleanup_generated_pip_conf' EXIT
 prepare_pip_conf
 
 cat >"${IMAGE_TAG_FILE}" <<EOF
@@ -100,6 +103,7 @@ echo "  repo:      ${AIRFLOW_IMAGE_REPO}"
 echo "  tag:       ${AIRFLOW_IMAGE_TAG}"
 echo "  image:     ${AIRFLOW_IMAGE}"
 echo "  platform:  ${PLATFORM}"
+echo "  frontend:  ${DOCKERFILE_FRONTEND}"
 echo "  push:      ${PUSH_IMAGE}"
 echo "  pypi:      ${PYPI_INDEX_URL}"
 echo "  uv index:  ${UV_INDEX_URL}"
@@ -111,6 +115,8 @@ echo
 
 build_args=(
     buildx build
+    --progress=plain
+    --build-arg "BUILDKIT_SYNTAX=${DOCKERFILE_FRONTEND}"
     --platform "${PLATFORM}"
     --build-arg AIRFLOW_INSTALLATION_METHOD=.
     --build-arg AIRFLOW_SOURCES_FROM=.
@@ -138,7 +144,33 @@ fi
 
 build_args+=("${REPO_ROOT}")
 
-docker "${build_args[@]}"
+build_with_network_retries() {
+    local delay status
+    local transient='unexpected EOF|: EOF|connection reset by peer|connection timed out|i/o timeout|TLS handshake timeout|context deadline exceeded|Client\.Timeout exceeded|temporary failure in name resolution'
+    for delay in 5 10 20 0; do
+        if docker "${build_args[@]}" 2>&1 | tee "${BUILD_LOG}"; then
+            return 0
+        else
+            status=${PIPESTATUS[0]}
+        fi
+        # A logging failure must never cause a successful push to be repeated.
+        if (( status == 0 )); then
+            return 1
+        fi
+        if (( delay == 0 || status >= 128 )); then
+            return "${status}"
+        fi
+        # Ignore earlier network warnings if the build ended with a permanent error.
+        if tail -n 1 "${BUILD_LOG}" | grep -Ei 'unauthorized|denied|forbidden|context canceled' >/dev/null ||
+            ! tail -n 25 "${BUILD_LOG}" | grep -Ei "${transient}" >/dev/null; then
+            return "${status}"
+        fi
+        echo "Transient build network error. Retrying in ${delay}s with the same image tag." >&2
+        sleep "${delay}"
+    done
+}
+
+build_with_network_retries
 
 echo
 echo "Airflow image is ready: ${AIRFLOW_IMAGE}"
