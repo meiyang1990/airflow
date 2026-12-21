@@ -23,6 +23,7 @@ import json
 import re
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote_plus
 
 import yaml
 from sqlalchemy import ForeignKeyConstraint, Integer, select
@@ -48,33 +49,73 @@ class ParameterSnapshotLimitExceeded(ValueError):
     """Merged parameter fragments exceed the storage limits."""
 
 
+# Keep snapshot masking aligned across the independently deployed reporter and API.
+_CREDENTIAL = re.compile(
+    r"password|passwd|passphrase|passcode|secret|token|credential|private.?key|access.?key|api.?key|authorization|signature"
+    r"|(?:^|[^a-z0-9])(?:pass|pwd|pswd|auth|bearer|jwt|ak|sk)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _is_credential(key: str) -> bool:
+    # Split camelCase before checking short aliases, so bypass and passenger stay visible.
+    normalized = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)
+    return should_hide_value_for_key(key) or bool(_CREDENTIAL.search(key) or _CREDENTIAL.search(normalized))
+
+
+def _mask_query(match: re.Match[str]) -> str:
+    if _is_credential(unquote_plus(match["key"])):
+        return match["prefix"] + "***"
+    return match[0]
+
+
+_INLINE_KEY = re.compile(
+    r"""(?<![\w.-])(?:["']?(?P<key>[\w.-]+)["']?[ \t]*[:=][ \t]*|--(?P<arg>[\w.-]+)[ \t]+)"""
+)
+_INLINE_VALUE = re.compile(
+    r"""(?:(?:Bearer|Basic)[ \t]+)?(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s,'"{}&]+)""", re.IGNORECASE
+)
+
+
+def _mask_inline_credentials(text: str) -> str:
+    """Mask assignments and CLI options while preserving their quoting."""
+    if not text or not any(marker in text for marker in (":", "=", "--")):
+        return text
+
+    parts = []
+    end = 0
+    for match in _INLINE_KEY.finditer(text):
+        key = match["key"] or match["arg"]
+        if match.start() < end or not _is_credential(key):
+            continue
+        value = _INLINE_VALUE.match(text, match.end())
+        if not value:
+            continue
+        quote = value[0][0] if value[0][0] in "\"'" else ""
+        parts.append(text[end : value.start()] + quote + "***" + quote)
+        end = value.end()
+    return "".join(parts) + text[end:]
+
+
 def sanitize_parameters(value: Any, *, name: str = "", depth: int = 0) -> Any:
     """Mask structured secrets, embedded YAML/JSON and credentials in URLs."""
     if depth > 30:
         raise ValueError("Parameter nesting limit exceeded")
-    if should_hide_value_for_key(name) or re.search(
-        r"password|secret|token|credential|private.?key|access.?key|api.?key|authorization",
-        name,
-        re.IGNORECASE,
-    ):
+    if _is_credential(str(name)):
         return "***"
     if isinstance(value, dict):
-        result = {key: sanitize_parameters(item, name=key, depth=depth + 1) for key, item in value.items()}
-        env_name = value.get("name", value.get("key", ""))
-        if (
-            isinstance(env_name, str)
-            and (
-                should_hide_value_for_key(env_name)
-                or re.search(
-                    r"password|secret|token|credential|private.?key|access.?key|api.?key",
-                    env_name,
-                    re.IGNORECASE,
-                )
-            )
-            and "value" in result
-        ):
-            result["value"] = "***"
-        return result
+        sensitive_env = any(
+            str(key).lower() in {"name", "key", "env", "env_name"}
+            and isinstance(item, str)
+            and _is_credential(item)
+            for key, item in value.items()
+        )
+        return {
+            key: "***"
+            if sensitive_env and str(key).lower() == "value"
+            else sanitize_parameters(item, name=key, depth=depth + 1)
+            for key, item in value.items()
+        }
     if isinstance(value, list):
         return [sanitize_parameters(item, depth=depth + 1) for item in value]
     if isinstance(value, str):
@@ -91,13 +132,8 @@ def sanitize_parameters(value: Any, *, name: str = "", depth: int = 0) -> Any:
             except yaml.YAMLError:
                 return "[unavailable: invalid configuration text]"
         value = re.sub(r"(://)[^/@\s]+@", r"\1***@", value)
-        value = re.sub(
-            r"([?&](?:token|password|secret|api_key|access_key|signature)=)[^&\s]*",
-            r"\1***",
-            value,
-            flags=re.IGNORECASE,
-        )
-        return redact(value, max_depth=30)
+        value = re.sub(r"(?P<prefix>[?&](?P<key>[^?&#=\s]+)=)[^&#\s]*", _mask_query, value)
+        return redact(_mask_inline_credentials(value), max_depth=30)
     return value
 
 

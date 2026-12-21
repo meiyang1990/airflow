@@ -40,6 +40,64 @@ from airflow.utils.state import State
 from tests_common.test_utils.db import clear_db_runs
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "cloud_platform_pass",
+        "PASS",
+        "cloudPlatformPass",
+        "db.pwd",
+        "db-passwd",
+        "pswd",
+        "password",
+        "passphrase",
+        "passcode",
+        "refresh_token",
+        "accessToken",
+        "apiKey",
+        "private_key",
+        "clientSecret",
+        "Authorization",
+        "jwt",
+        "AWS_ACCESS_KEY_ID",
+        "sk",
+    ],
+)
+def test_mask_parameter_credentials(key):
+    params = {key: "example-value", "count": 2}
+    sanitized = sanitize_parameters(
+        {
+            "submitted": json.dumps(params),
+            "source_yaml": yaml.safe_dump(params),
+            "effective_yaml": yaml.safe_dump(params),
+            "effective": params,
+            "env": [{"name": "other", "key": key, "value": "example-value"}],
+            "url": f"https://host/?{key}=example-value&count=2",
+        }
+    )
+    assert "example-value" not in str(sanitized)
+    expected = {key: "***", "count": 2}
+    assert sanitized["effective"] == json.loads(sanitized["submitted"]) == expected
+    assert yaml.safe_load(sanitized["source_yaml"]) == yaml.safe_load(sanitized["effective_yaml"]) == expected
+    assert sanitized["env"][0]["value"] == "***"
+    assert sanitized["url"].endswith("=***&count=2")
+
+
+def test_mask_inline_credentials():
+    assert (
+        sanitize_parameters('entrypoint: --cloud-platform-pass "two words" --count 2')
+        == 'entrypoint: --cloud-platform-pass "***" --count 2'
+    )
+    assert sanitize_parameters("Authorization: Bearer example-value") == "Authorization: ***"
+    assert sanitize_parameters("db_pwd=test-value, bypass=true") == "db_pwd=***, bypass=true"
+
+
+def test_mask_parameter_key_boundaries():
+    params = {"bypass": True, "passenger": 4, "compass": "north", "passing": False}
+    assert sanitize_parameters(params) == params
+    assert sanitize_parameters("https://host/?db%5Fpass=example") == "https://host/?db%5Fpass=***"
+
+
 def test_sanitize_structured_and_embedded_parameters():
     value = {
         "submitted": '{"password": "hidden-secret", "count": 2}',
