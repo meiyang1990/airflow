@@ -76,7 +76,11 @@ export const usePagedLogs = ({
   const [firstPageContent, setFirstPageContent] = useState<Array<LogEntry>>([]);
   const [tailContent, setTailContent] = useState<Array<LogEntry>>([]);
   const [continuationToken, setContinuationToken] = useState<string | null>();
-  const [error, setError] = useState<unknown>();
+  const [firstError, setFirstError] = useState<unknown>();
+  const [tailError, setTailError] = useState<unknown>();
+  const [pollError, setPollError] = useState<unknown>();
+  const [olderError, setOlderError] = useState<unknown>();
+  const [newerError, setNewerError] = useState<unknown>();
   const [isLoading, setIsLoading] = useState(false);
   const [isLoadingNewer, setIsLoadingNewer] = useState(false);
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
@@ -148,12 +152,13 @@ export const usePagedLogs = ({
         if (requestId.current !== currentRequest) {
           return;
         }
+        setPollError(undefined);
         appendContent(response.content);
         setContinuationToken(response.continuation_token);
         setNextPageToken(response.next_page_token);
       } catch (requestError) {
         if (requestId.current === currentRequest) {
-          setError(requestError);
+          setPollError(requestError);
         }
       }
       if (requestId.current === currentRequest) {
@@ -170,7 +175,11 @@ export const usePagedLogs = ({
     setFirstPageContent([]);
     setTailContent([]);
     setContinuationToken(undefined);
-    setError(undefined);
+    setFirstError(undefined);
+    setTailError(undefined);
+    setPollError(undefined);
+    setOlderError(undefined);
+    setNewerError(undefined);
     setIsLoading(enabled);
     setIsLoadingNewer(false);
     setIsLoadingOlder(false);
@@ -191,29 +200,39 @@ export const usePagedLogs = ({
       return undefined;
     }
 
-    void Promise.all([firstPageRequest, tailRequest])
-      .then(([firstPageResponse, tailResponse]) => {
-        if (requestId.current !== currentRequest) {
-          return;
-        }
-        setFirstPageContent(firstPageResponse.content);
-        setTailContent(tailResponse.content);
-        setContinuationToken(tailResponse.continuation_token);
-        setNextPageToken(undefined);
-        setPreviousPageToken(tailResponse.previous_page_token);
-      })
-      .catch((requestError: unknown) => {
+    const onError = (report: (reason: unknown) => void) => (requestError: unknown) => {
+      if (requestId.current === currentRequest) {
+        report(requestError);
+      }
+    };
+    const finish = () => {
+      if (requestId.current === currentRequest) {
+        setIsLoading(false);
+      }
+    };
+
+    void firstPageRequest
+      .then((page) => {
         if (requestId.current === currentRequest) {
-          setError(requestError);
+          setFirstPageContent(page.content);
         }
       })
-      .finally(() => {
+      .catch(onError(setFirstError))
+      .finally(finish);
+
+    void tailRequest
+      .then((page) => {
         if (requestId.current === currentRequest) {
-          setIsLoading(false);
+          setTailContent(page.content);
+          setContinuationToken(page.continuation_token);
+          setPreviousPageToken(page.previous_page_token);
         }
-      });
+      })
+      .catch(onError(setTailError))
+      .finally(finish);
 
     return () => {
+      requestId.current += 1;
       firstPageRequest.cancel();
       tailRequest.cancel();
     };
@@ -267,11 +286,12 @@ export const usePagedLogs = ({
 
           return combined;
         });
+        setOlderError(undefined);
         setPreviousPageToken(response.previous_page_token);
       })
       .catch((requestError: unknown) => {
         if (requestId.current === currentRequest) {
-          setError(requestError);
+          setOlderError(requestError);
         }
       })
       .finally(() => {
@@ -312,12 +332,13 @@ export const usePagedLogs = ({
 
           return combined;
         });
+        setNewerError(undefined);
         setNextPageToken(response.next_page_token);
         setContinuationToken(response.continuation_token);
       })
       .catch((requestError: unknown) => {
         if (requestId.current === currentRequest) {
-          setError(requestError);
+          setNewerError(requestError);
         }
       })
       .finally(() => {
@@ -344,7 +365,7 @@ export const usePagedLogs = ({
 
   return {
     content,
-    error,
+    error: pollError ?? olderError ?? newerError ?? firstError ?? tailError,
     hasMoreNewer: nextPageToken !== undefined && nextPageToken !== null,
     hasMoreOlder: previousPageToken !== undefined && previousPageToken !== null,
     isLoading,

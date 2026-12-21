@@ -305,6 +305,38 @@ class TestTaskInstancesLog:
         assert body["content"][-1]["event"] == "large-log-line-9999"
         assert body["previous_page_token"] is not None
 
+    @mock.patch(
+        "airflow.utils.log.log_reader.TaskLogReader.read_log_chunks",
+        side_effect=AssertionError("unexpected full scan"),
+    )
+    def test_large_file_pages_seek_in_both_directions(self, _read_chunks):
+        path = (
+            self.log_dir
+            / f"dag_id={self.DAG_ID}"
+            / f"run_id={self.RUN_ID}"
+            / f"task_id={self.TASK_ID}"
+            / "attempt=1.log"
+        )
+        with path.open("wb") as file:
+            file.seek(3 * 1024**3)
+            file.write(b"\nzero\none\ntwo\nthree\nfour")
+        url = f"/dags/{self.DAG_ID}/dagRuns/{self.RUN_ID}/taskInstances/{self.TASK_ID}/logs/1"
+
+        def get_page(**params):
+            response = self.client.get(
+                url, params={"limit": 2, **params}, headers={"Accept": "application/json"}
+            )
+            assert response.status_code == 200
+            return response.json()
+
+        tail = get_page(tail=True)
+        assert [row["event"] for row in tail["content"]] == ["three", "four"]
+        older = get_page(page_token=tail["previous_page_token"])
+        assert [row["event"] for row in older["content"]] == ["one", "two"]
+        newer = get_page(page_token=older["next_page_token"])
+        assert newer["content"] == tail["content"]
+        assert newer["next_page_token"] is None
+
     def test_should_stream_download_as_attachment(self):
         log_path = (
             self.log_dir

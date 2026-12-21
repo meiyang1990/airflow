@@ -517,10 +517,11 @@ class KubernetesExecutor(BaseExecutor):
                 container="base",
                 follow=False,
                 tail_lines=self.RUNNING_POD_LOG_LINES,
+                limit_bytes=1024 * 1024,  # A single pod log line can exceed the page budget.
                 _preload_content=False,
             )
             for line in res:
-                log.append(remove_escape_codes(line.decode()))
+                log.append(remove_escape_codes(line.decode(errors="replace")))
             if log:
                 messages.append("Found logs through kube API")
         except Exception as e:

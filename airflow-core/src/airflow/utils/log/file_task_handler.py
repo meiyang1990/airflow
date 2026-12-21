@@ -23,7 +23,7 @@ import heapq
 import io
 import logging
 import os
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import suppress
 from datetime import datetime
 from enum import Enum
@@ -106,6 +106,9 @@ class LogMetadata(TypedDict):
 
     end_of_log: bool
     log_pos: NotRequired[int]
+    file_before: NotRequired[int]
+    file_after: NotRequired[int]
+    live_seen: NotRequired[list[str]]
     # the following attributes are used for Elasticsearch and OpenSearch log handlers
     offset: NotRequired[str | int]
     # Ensure a string here. Large offset numbers will get JSON.parsed incorrectly
@@ -166,7 +169,7 @@ def _set_task_deferred_context_var():
         h.ctx_task_deferred = True
 
 
-def _fetch_logs_from_service(url: str, log_relative_path: str) -> Response:
+def _fetch_logs_from_service(url: str, log_relative_path: str, *, tail_bytes: int | None = None) -> Response:
     # Import occurs in function scope for perf. Ref: https://github.com/apache/airflow/pull/21438
     import requests
 
@@ -184,10 +187,13 @@ def _fetch_logs_from_service(url: str, log_relative_path: str) -> Response:
         valid_for=conf.getint("webserver", "log_request_clock_grace", fallback=30),
         audience="task-instance-logs",
     )
+    headers = {"Authorization": generator.generate({"filename": log_relative_path})}
+    if tail_bytes:
+        headers.update({"Range": f"bytes=-{tail_bytes}", "Accept-Encoding": "identity"})
     response = requests.get(
         url,
         timeout=timeout,
-        headers={"Authorization": generator.generate({"filename": log_relative_path})},
+        headers=headers,
         stream=True,
     )
     response.encoding = "utf-8"
@@ -248,7 +254,7 @@ def _stream_lines_by_chunk(
 
 
 def _log_stream_to_parsed_log_stream(
-    log_stream: RawLogStream,
+    log_stream: Iterable[str],
 ) -> ParsedLogStream:
     """
     Turn a str log stream into a generator of parsed log lines.
@@ -889,6 +895,41 @@ class FileTaskHandler(logging.Handler):
             # Read the log file and yield lines
             log_streams.append(_stream_lines_by_chunk(open(path, encoding="utf-8")))
         return sources, log_streams
+
+    def read_live_tail(
+        self, ti: TaskInstance | TaskInstanceHistory, try_number: int, relative_path: str
+    ) -> list[StructuredLogMessage]:
+        """Get a bounded executor or worker snapshot to supplement the shared file."""
+        budget = 256 * 1024
+        try:
+            sources, logs = self._get_executor_get_task_log(ti)(ti, try_number) or ([], [])
+            if sources or logs:
+                # The Kubernetes executor already requests the last 100 pod lines.
+                chunks = []
+                for chunk in reversed(logs):
+                    chunks.append(chunk[-budget:])
+                    budget -= len(chunks[-1])
+                    if not budget:
+                        break
+                text = "\n".join(reversed(chunks))
+            else:
+                url, path = self._get_log_retrieval_url(ti, relative_path, log_type=LogType.WORKER)
+                with _fetch_logs_from_service(url, path, tail_bytes=budget) as response:
+                    if response.status_code not in (200, 206):
+                        return []
+                    # Never consume an unbounded body from a server ignoring Range.
+                    data = response.raw.read(budget + 1)
+                    if len(data) > budget:
+                        return []
+                    if response.status_code == 206 and not response.headers.get(
+                        "Content-Range", ""
+                    ).startswith("bytes 0-"):
+                        data = data.partition(b"\n")[2]
+                    text = data[: data.rfind(b"\n") + 1].decode("utf-8", errors="replace")
+            return [entry for _, _, entry in _log_stream_to_parsed_log_stream(text.splitlines()[-100:])]
+        except Exception:
+            logger.warning("Unable to supplement local task logs with live logs", exc_info=True)
+            return []
 
     def _read_from_logs_server(
         self,

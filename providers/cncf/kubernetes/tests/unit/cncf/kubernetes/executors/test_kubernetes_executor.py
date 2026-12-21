@@ -1446,6 +1446,7 @@ class TestKubernetesExecutor:
         messages, logs = executor.get_task_log(ti=ti, try_number=1)
 
         mock_kube_client.read_namespaced_pod_log.assert_called_once()
+        assert mock_kube_client.read_namespaced_pod_log.call_args.kwargs["limit_bytes"] == 1024 * 1024
         assert messages == [
             "Attempting to fetch logs from pod  through kube API",
             "Found logs through kube API",

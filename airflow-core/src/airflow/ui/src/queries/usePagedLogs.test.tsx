@@ -87,6 +87,33 @@ describe("usePagedLogs", () => {
     expect(result.current.content).toEqual([{ event: "first" }, { event: "last" }]);
   });
 
+  it.each([true, false])(
+    "shows the faster page while the other is pending (tail first %s)",
+    async (tailFirst) => {
+      let resolveSlow!: (page: TaskInstancesLogResponse) => void;
+      const slow = Object.assign(
+        new Promise<TaskInstancesLogResponse>((resolve) => {
+          resolveSlow = resolve;
+        }),
+        { cancel: vi.fn() },
+      );
+      const fast = cancelableResponse(response({ content: [{ event: tailFirst ? "last" : "first" }] }));
+
+      vi.mocked(TaskInstanceService.getLog)
+        .mockReturnValueOnce((tailFirst ? slow : fast) as never)
+        .mockReturnValueOnce((tailFirst ? fast : slow) as never);
+
+      const { result } = renderHook(() => usePagedLogs({ dagId: "test-dag", taskInstance, tryNumber: 1 }), {
+        wrapper,
+      });
+
+      await waitFor(() => expect(result.current.isLoading).toBe(false));
+      expect(result.current.content).toEqual([{ event: tailFirst ? "last" : "first" }]);
+      act(() => resolveSlow(response({ content: [{ event: tailFirst ? "first" : "last" }] })));
+      await waitFor(() => expect(result.current.content).toEqual([{ event: "first" }, { event: "last" }]));
+    },
+  );
+
   it("does not request logs while a preview is collapsed", () => {
     renderHook(() => usePagedLogs({ dagId: "test-dag", enabled: false, taskInstance, tryNumber: 1 }), {
       wrapper,
@@ -162,6 +189,43 @@ describe("usePagedLogs", () => {
     expect(TaskInstanceService.getLog).toHaveBeenLastCalledWith(
       expect.objectContaining({ token: "continue" }),
     );
+  });
+
+  it.each([false, true])("clears only recovered polling errors (first page failed %s)", async (failed) => {
+    vi.useFakeTimers();
+    mockUseAutoRefresh.mockReturnValue(10);
+    const firstError = new Error("first");
+    const pollError = new Error("poll");
+    const reject = (error: Error) => Object.assign(Promise.reject(error), { cancel: vi.fn() });
+
+    vi.mocked(TaskInstanceService.getLog)
+      .mockImplementationOnce(() => (failed ? reject(firstError) : cancelableResponse(response())) as never)
+      .mockReturnValueOnce(cancelableResponse(response({ continuation_token: "continue" })) as never)
+      .mockImplementationOnce(() => reject(pollError) as never)
+      .mockReturnValueOnce(cancelableResponse(response({ content: [{ event: "recovered" }] })) as never);
+    const runningTask = { ...taskInstance, state: "running" } as TaskInstanceResponse;
+
+    try {
+      const { result } = renderHook(
+        () => usePagedLogs({ dagId: "test-dag", taskInstance: runningTask, tryNumber: 1 }),
+        { wrapper },
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(result.current.error).toBe(pollError);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(result.current.error).toBe(failed ? firstError : undefined);
+      expect(result.current.content.at(-1)).toEqual({ event: "recovered" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("continues polling when no new logs change the continuation token", async () => {

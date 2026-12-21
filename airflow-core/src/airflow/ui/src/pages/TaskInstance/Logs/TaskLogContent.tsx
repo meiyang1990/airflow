@@ -61,7 +61,7 @@ export const TaskLogContent = ({
     );
   }
 
-  if (displayError !== undefined && displayError !== null) {
+  if (displayError !== undefined && displayError !== null && parsedLogs.length === 0) {
     return (
       <Box p={2}>
         <ErrorAlert error={displayError} />
@@ -95,6 +95,7 @@ export const TaskLogContent = ({
       overflow="auto"
       ref={scrollRef}
     >
+      {displayError !== undefined && displayError !== null ? <ErrorAlert error={displayError} /> : undefined}
       <Box height={`${virtualizer.getTotalSize()}px`} position="relative" width="100%">
         {virtualizer.getVirtualItems().map((virtualRow) => (
           <Box

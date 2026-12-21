@@ -236,11 +236,11 @@ def get_log(
         scope = [dag_id, dag_run_id, task_id, map_index, try_number]
         serializer = URLSafeSerializer(request.app.state.secret_key)
         previous_page_token = None
-        if page.start > 0 and task_log_reader.supports_older_log_pages:
+        if (page.start > 0 or page.file_start) and task_log_reader.supports_older_log_pages:
             previous_page_token = serializer.dumps(
                 {
                     "direction": "previous",
-                    "metadata": metadata,
+                    "metadata": {"file_before": page.file_start} if page.file_start is not None else metadata,
                     "scope": scope,
                     "start": max(0, page.start - limit),
                 }
@@ -250,9 +250,9 @@ def get_log(
             next_page_token = serializer.dumps(
                 {
                     "direction": "next",
-                    "metadata": metadata,
+                    "metadata": {"file_after": page.file_end} if page.file_end is not None else metadata,
                     "scope": scope,
-                    "start": page.start + len(page.content),
+                    "start": 0 if page.file_end is not None else page.start + len(page.content),
                 }
             )
         encoded_token = None

@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import copy
+import io
+import json
 import os
 import sys
 import tempfile
@@ -30,7 +32,14 @@ from airflow._shared.timezones import timezone
 from airflow.config_templates.airflow_local_settings import DEFAULT_LOGGING_CONFIG
 from airflow.models.tasklog import LogTemplate
 from airflow.utils.log.file_task_handler import FileTaskHandler, StructuredLogMessage
-from airflow.utils.log.log_reader import TaskLogReader, _read_page_from_stream
+from airflow.utils.log.log_reader import (
+    MAX_LINE_BYTES,
+    MAX_SCAN_BYTES,
+    TRUNCATED_LINE,
+    TaskLogReader,
+    _file_page,
+    _read_page_from_stream,
+)
 from airflow.utils.log.logging_mixin import ExternalLoggingMixin
 from airflow.utils.state import TaskInstanceState
 from airflow.utils.types import DagRunType
@@ -40,6 +49,50 @@ from tests_common.test_utils.db import clear_db_dags, clear_db_runs
 from tests_common.test_utils.file_task_handler import convert_list_to_stream
 
 pytestmark = pytest.mark.db_test
+
+
+def test_large_tail_reads_only_blocks_covering_last_500_entries(tmp_path):
+    with (tmp_path / "large.log").open("w+b") as file:
+        file.seek(3 * 1024**3)
+        file.write(b"\n")
+        for index in range(1000):
+            file.write(json.dumps({"event": f"{index:04d}" + "x" * 480}).encode() + b"\n")
+        size = file.tell()
+        tracked = mock.Mock(wraps=file)
+        page = _file_page(tracked, size=size, offset=size, backwards=True, limit=500, live=True)
+        assert [entry.event[:4] for entry in page.content] == [f"{i:04d}" for i in range(500, 1000)]
+        assert sum(call.args[0] for call in tracked.read.call_args_list) <= 256 * 1024
+
+
+@pytest.mark.parametrize("backwards", [True, False])
+def test_oversize_line_is_reported_without_losing_neighbors(backwards):
+    data = b"before\n" + b"x" * (MAX_LINE_BYTES + 1) + b"\nafter\n"
+    page = _file_page(
+        io.BytesIO(data),
+        size=len(data),
+        offset=len(data) if backwards else 0,
+        backwards=backwards,
+        limit=10,
+        live=True,
+    )
+    assert [entry.event for entry in page.content] == ["before", TRUNCATED_LINE, "after"]
+    assert page.file_start == 0
+    assert page.file_end == len(data)
+
+
+@pytest.mark.parametrize("backwards", [True, False])
+def test_scan_budget_for_unterminated_line(backwards):
+    size = 2 * MAX_SCAN_BYTES
+    file = mock.Mock(wraps=io.BytesIO(b"x" * size))
+    page = _file_page(
+        file, size=size, offset=size if backwards else 0, backwards=backwards, limit=2, live=True
+    )
+    assert [entry.event for entry in page.content] == [TRUNCATED_LINE]
+    requests = file.read.call_args_list if backwards else file.readline.call_args_list
+    assert sum(call.args[0] for call in requests) == MAX_SCAN_BYTES
+    assert max(call.args[0] for call in requests) <= MAX_LINE_BYTES + 1
+    assert page.file_start == (MAX_SCAN_BYTES if backwards else 0)
+    assert page.file_end == (size if backwards else MAX_SCAN_BYTES)
 
 
 class TestLogView:
@@ -138,6 +191,96 @@ class TestLogView:
         assert logs[1].event == "::endgroup::"
         assert logs[2].event == "try_number=1."
         assert metadata == {"end_of_log": True, "log_pos": 1}
+
+    def test_small_live_file_uses_byte_cursor_across_growth(self):
+        reader = TaskLogReader()
+        handler = reader.log_handler
+        path = os.path.join(self.log_dir, handler._render_filename(self.ti, 3))
+        with (
+            mock.patch.object(reader, "read_log_chunks", side_effect=AssertionError("unexpected full scan")),
+            mock.patch.object(handler, "read_live_tail", return_value=[]),
+        ):
+            _, token = reader.read_log_page(self.ti, 3, {}, limit=10, tail=True)
+            assert token["file_after"] == os.path.getsize(path)
+            with open(path, "ab") as file:
+                file.write(b"new\n" + b"x\n" * 3_000_000)
+            page, _ = reader.read_log_page(self.ti, 3, token, limit=2)
+            assert [entry.event for entry in page.content] == ["new", "x"]
+            assert page.has_more_after
+            assert page.file_start == token["file_after"]
+
+    def test_executor_snapshot_merges_and_polls_without_replay(self):
+        reader = TaskLogReader()
+        handler = reader.log_handler
+        path = os.path.join(self.log_dir, handler._render_filename(self.ti, 3))
+        with open(path, "wb") as file:
+            file.seek(6 * 1024**2)
+            file.write(b"\nolder\nlocal\nshared\n")
+        executor = mock.Mock(return_value=(["pod"], ["shared\npod-only\n"]))
+        with (
+            mock.patch.object(handler, "_get_executor_get_task_log", return_value=executor),
+            mock.patch.object(reader, "read_log_chunks", side_effect=AssertionError("unexpected full scan")),
+        ):
+            page, token = reader.read_log_page(self.ti, 3, {}, limit=2, tail=True)
+            assert [entry.event for entry in page.content] == ["shared", "pod-only"]
+            older, _ = reader.read_log_page(self.ti, 3, {"file_before": page.file_start}, limit=1)
+            assert [entry.event for entry in older.content] == ["local"]
+            executor.assert_called_once_with(self.ti, 3)
+            page, token = reader.read_log_page(self.ti, 3, token, limit=2)
+            assert page.content == []
+            executor.return_value = (["pod"], ["pod-only\nlatest\n"])
+            page, _ = reader.read_log_page(self.ti, 3, token, limit=2)
+            assert [entry.event for entry in page.content] == ["latest"]
+
+    def test_worker_range_supplements_local_tail(self):
+        reader = TaskLogReader()
+        handler = reader.log_handler
+        response = mock.MagicMock(status_code=206, headers={"Content-Range": "bytes 9-25/26"})
+        response.__enter__.return_value = response
+        response.raw.read.return_value = b"split\ntry_number=3.\nworker\npartial"
+        with (
+            mock.patch.object(handler, "_get_executor_get_task_log", return_value=lambda *_: ([], [])),
+            mock.patch(
+                "airflow.utils.log.file_task_handler._fetch_logs_from_service", return_value=response
+            ) as fetch,
+        ):
+            page, _ = reader.read_log_page(self.ti, 3, {}, limit=10, tail=True)
+        assert [entry.event for entry in page.content] == ["try_number=3.", "worker"]
+        assert fetch.call_args.kwargs["tail_bytes"] == 256 * 1024
+        response.raw.read.assert_called_once_with(256 * 1024 + 1)
+        response.__exit__.assert_called_once()
+
+    def test_remote_logging_uses_merged_reader(self):
+        reader = TaskLogReader()
+        with (
+            mock.patch("airflow.logging_config.get_remote_task_log", return_value=mock.Mock()),
+            mock.patch.object(
+                reader,
+                "read_log_chunks",
+                return_value=(iter([StructuredLogMessage(event="remote")]), {"end_of_log": False}),
+            ),
+        ):
+            page, _ = reader.read_log_page(self.ti, 3, {}, limit=10, tail=True)
+        assert [entry.event for entry in page.content] == ["remote"]
+
+    @mock.patch.object(FileTaskHandler, "read_live_tail", return_value=[])
+    def test_live_file_tail_and_incremental_reads(self, _live_tail):
+        reader = TaskLogReader()
+        path = os.path.join(self.log_dir, reader.log_handler._render_filename(self.ti, 3))
+        message = "中" * 30000
+        with open(path, "wb") as file:
+            file.seek(6 * 1024**2)
+            file.write(f'\nold\n{{"event":"{message}"}}\nlast\npar'.encode())
+        with mock.patch.object(reader, "read_log_chunks", side_effect=AssertionError("unexpected full scan")):
+            page, token = reader.read_log_page(self.ti, 3, {}, limit=2, tail=True)
+            assert [entry.event for entry in page.content] == [message, "last"]
+            assert not token["end_of_log"]
+            with open(path, "ab") as file:
+                file.write(b"tial\nnew\n")
+            page, token = reader.read_log_page(self.ti, 3, token, limit=2)
+            assert [entry.event for entry in page.content] == ["partial", "new"]
+            page, _ = reader.read_log_page(self.ti, 3, token, limit=2)
+            assert not page.content
 
     def test_read_log_page_from_start(self):
         stream = iter(StructuredLogMessage(event=f"line-{index}") for index in range(5))
