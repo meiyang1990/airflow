@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime, timezone
 from typing import Annotated, Literal, cast
 
@@ -76,6 +77,7 @@ from airflow.api_fastapi.core_api.datamodels.ray_dashboard import (
     RayDashboardMetricSampleCollectionResponse,
     RayDashboardSnapshotCollectionResponse,
     RayDashboardSnapshotResponse,
+    RayMetricTimeline,
 )
 from airflow.api_fastapi.core_api.datamodels.task_instance_ai_diagnosis import (
     TaskInstanceAIDiagnosisItem,
@@ -103,6 +105,7 @@ from airflow.api_fastapi.core_api.datamodels.task_parameters import (
 )
 from airflow.api_fastapi.core_api.openapi.exceptions import create_openapi_http_exception_doc
 from airflow.api_fastapi.core_api.security import GetUserDep, ReadableTIFilterDep, requires_access_dag
+from airflow.api_fastapi.core_api.services.public.ray_timeline import read_ray_timeline
 from airflow.api_fastapi.core_api.services.public.task_instance_ai_diagnosis import (
     AIDiagnosisDisabledError,
     AIDiagnosisInvalidTaskStateError,
@@ -805,8 +808,25 @@ def get_ray_dashboard_snapshots(
     snapshots = []
     # Account for the JSON envelope, separators, and complete rows (including source_error).
     remaining = 4 * 1024 * 1024 - len(f'{{"snapshots":[],"total_entries":{total_entries}}}')
-    with session.execute(query) as result:
-        for row in result.mappings():
+
+    def page_rows():
+        if session.get_bind().dialect.name != "mysql":
+            with session.execute(query) as result:
+                yield from result.mappings()
+            return
+
+        # MySQL filesort can exhaust sort_buffer_size on a single JSON payload.
+        # Sort only IDs and restore their order within each bounded batch.
+        ids = list(session.scalars(query.with_only_columns(model.id)))
+        unordered = query.order_by(None).limit(None).offset(None)
+        for start in range(0, len(ids), 4):
+            batch = ids[start : start + 4]
+            with session.execute(unordered.where(model.id.in_(batch))) as result:
+                rows = {row["id"]: row for row in result.mappings()}
+            yield from (rows[key] for key in batch if key in rows)
+
+    with closing(page_rows()) as result:
+        for row in result:
             snapshot = RayDashboardSnapshotResponse.model_validate(row)
             size = len(snapshot.model_dump_json().encode()) + bool(snapshots)
             if size > remaining:
@@ -874,8 +894,16 @@ def get_ray_dashboard_actor_rankings(
     )
 
 
+def _validate_timeline_range(start_date: datetime | None, end_date: datetime | None) -> None:
+    if any(date is not None and date.utcoffset() is None for date in (start_date, end_date)):
+        raise HTTPException(422, "Timeline boundaries must include a time zone")
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(422, "start_date must not exceed end_date")
+
+
 @task_instances_router.get(
     task_instances_prefix + "/{task_id}/{map_index}/rayDashboard/actorAliveTimeline",
+    response_model_exclude_unset=True,
     responses=create_openapi_http_exception_doc([status.HTTP_404_NOT_FOUND]),
     dependencies=[Depends(requires_access_dag(method="GET", access_entity=DagAccessEntity.TASK_INSTANCE))],
 )
@@ -889,6 +917,7 @@ def get_ray_dashboard_actor_alive_timeline(
     bucket_seconds: Annotated[int, Query(ge=1, le=3600)] = 10,
     start_date: Annotated[datetime | None, Query()] = None,
     end_date: Annotated[datetime | None, Query()] = None,
+    max_points: Annotated[int | None, Query(ge=4, le=5000)] = None,
     limit: Annotated[int, Query(ge=1, le=RAY_DASHBOARD_ALIVE_ACTOR_TIMELINE_SAMPLE_LIMIT)] = (
         RAY_DASHBOARD_ALIVE_ACTOR_TIMELINE_SAMPLE_LIMIT
     ),
@@ -904,6 +933,32 @@ def get_ray_dashboard_actor_alive_timeline(
     )
     if dashboard is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Ray Dashboard data not found")
+
+    if max_points is not None:
+        _validate_timeline_range(start_date, end_date)
+        timeline = read_ray_timeline(
+            dashboard_id=dashboard.id,
+            metric_name=RAY_DASHBOARD_ALIVE_ACTOR_METRIC_NAME,
+            actor_name=RAY_DASHBOARD_ALIVE_ACTOR_NAME,
+            state=RAY_DASHBOARD_ALIVE_ACTOR_STATE,
+            start_date=start_date,
+            end_date=end_date,
+            max_points=max_points,
+            bucket_seconds=bucket_seconds,
+            alive=True,
+            session=session,
+        )
+        return RayDashboardActorAliveTimelineResponse(
+            bucket_seconds=bucket_seconds,
+            points=[
+                RayDashboardActorAliveTimelinePoint(
+                    sampled_at=_bucket_start(point.sampled_at, bucket_seconds),
+                    value=point.value,
+                    **({"break_before": True} if point.break_before else {}),
+                )
+                for point in timeline.samples
+            ],
+        )
 
     query = select(RayDashboardMetricSample).where(
         RayDashboardMetricSample.dashboard_id == dashboard.id,
@@ -921,6 +976,63 @@ def get_ray_dashboard_actor_alive_timeline(
     return RayDashboardActorAliveTimelineResponse(
         bucket_seconds=bucket_seconds,
         points=_actor_alive_timeline_points(samples, bucket_seconds),
+    )
+
+
+@task_instances_router.get(
+    task_instances_prefix + "/{task_id}/{map_index}/rayDashboard/metrics/timeline",
+    responses=create_openapi_http_exception_doc([status.HTTP_404_NOT_FOUND]),
+    dependencies=[Depends(requires_access_dag(method="GET", access_entity=DagAccessEntity.TASK_INSTANCE))],
+)
+def get_ray_dashboard_metric_timeline(
+    dag_id: str,
+    dag_run_id: str,
+    task_id: str,
+    map_index: int,
+    try_number: Annotated[int, Query(ge=1)],
+    session: SessionDep,
+    metric_name: Annotated[str | None, Query()] = None,
+    node_type: Annotated[str | None, Query()] = None,
+    pod_ip: Annotated[str | None, Query()] = None,
+    actor_name: Annotated[str | None, Query()] = None,
+    state: Annotated[str | None, Query()] = None,
+    start_date: Annotated[datetime | None, Query()] = None,
+    end_date: Annotated[datetime | None, Query()] = None,
+    max_points: Annotated[int, Query(ge=4, le=5000)] = 1000,
+    nodes_only: bool = False,
+    include_summary: bool = False,
+) -> RayMetricTimeline:
+    """Get full-range extrema per Pod, or per metric for the dashboard overview."""
+    _validate_timeline_range(start_date, end_date)
+    if (include_summary or nodes_only) and metric_name is not None:
+        raise HTTPException(422, "Summary and node views cannot be combined with a Pod metric")
+    if (actor_name is None) != (state is None) or (
+        metric_name is None and (actor_name or node_type or pod_ip)
+    ):
+        raise HTTPException(422, "Pod filters require metric_name and actor_name must be paired with state")
+    dashboard = get_ray_dashboard_task_instance(
+        dag_id=dag_id,
+        run_id=dag_run_id,
+        task_id=task_id,
+        map_index=map_index,
+        try_number=try_number,
+        session=session,
+    )
+    if dashboard is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Ray Dashboard data not found")
+    return read_ray_timeline(
+        dashboard_id=dashboard.id,
+        metric_name=metric_name,
+        nodes_only=nodes_only,
+        include_summary=include_summary,
+        node_type=node_type,
+        pod_ip=pod_ip,
+        actor_name=actor_name,
+        state=state,
+        start_date=start_date,
+        end_date=end_date,
+        max_points=max_points,
+        session=session,
     )
 
 

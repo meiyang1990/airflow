@@ -30,6 +30,7 @@ import pytest
 from sqlalchemy import delete, func, select, update
 
 from airflow._shared.timezones.timezone import datetime
+from airflow.api_fastapi.core_api.services.public.ray_timeline import read_ray_timeline
 from airflow.api_fastapi.execution_api.datamodels.ray_dashboard import RayDashboardIngestionPayload
 from airflow.dag_processing.bundles.manager import DagBundlesManager
 from airflow.dag_processing.dagbag import DagBag, sync_bag_to_db
@@ -6110,6 +6111,191 @@ class TestRayDashboardMetricSamples:
         assert all(row["payload"] is None for row in summary[:-1])
         assert summary[-1]["payload"] == last[0]["payload"]
 
+    def test_metric_timeline_spans_entire_attempt(self, test_client, session, create_task_instance):
+        ti = create_task_instance(task_id="timeline", state=State.RUNNING)
+        dashboard = self._create_dashboard(session, ti)
+        start = pendulum.datetime(2026, 9, 19, 3, 20, tz="UTC")
+        metric = "ray_node_cpu_utilization"
+        add_ray_dashboard_metric_samples(
+            dashboard=dashboard,
+            samples=[
+                {
+                    "metric_name": metric,
+                    "name": "worker",
+                    "pod_ip": "10.0.0.1",
+                    "sampled_at": start.add(seconds=i),
+                    "value": {5001: 99, 5002: 1, 5003: 42}.get(i, 20),
+                }
+                for i in range(5004)
+            ]
+            + [
+                {
+                    "metric_name": metric,
+                    "name": "worker",
+                    "labels": {"instance": "legacy"},
+                    "sampled_at": start,
+                    "value": 15,
+                },
+                {"metric_name": metric, "name": "head", "pod_ip": "other", "sampled_at": start, "value": 100},
+            ],
+            session=session,
+        )
+        session.commit()
+        base = self._metrics_url(ti).replace("/metrics?", "/metrics/timeline?") + "&max_points=20"
+        url = base + "&metric_name=" + metric + "&node_type=worker"
+        response = test_client.get(url)
+        assert response.status_code == 200, response.text[:300]
+        data = response.json()
+        assert data["sampled"]
+        assert set(data["pod_ips"]) == {"10.0.0.1", "legacy"}
+        series = [row for row in data["samples"] if row["pod_ip"] == "10.0.0.1"]
+        assert len(series) <= 20
+        assert pendulum.parse(series[0]["sampled_at"]) == start
+        assert [row["value"] for row in series[-3:]] == [99, 1, 42]
+        assert "labels" not in series[0]
+        zoom = test_client.get(
+            url + "&pod_ip=10.0.0.1&start_date=2026-09-19T04:43:20Z&end_date=2026-09-19T04:43:22Z"
+        ).json()
+        assert not zoom["sampled"]
+        assert [row["value"] for row in zoom["samples"]] == [20, 99, 1]
+        assert test_client.get(url + "&pod_ip=unknown").json()["samples"] == []
+        assert (
+            test_client.get(
+                url + "&start_date=2026-09-20T00:00:00Z&end_date=2026-09-19T00:00:00Z"
+            ).status_code
+            == 422
+        )
+        assert test_client.get(url.replace("try_number=1", "try_number=2")).status_code == 404
+        overview = test_client.get(base).json()["samples"]
+        assert overview[-1]["value"] == 42
+        assert max(row["value"] for row in overview) == 100
+        assert test_client.get(self._metrics_url(ti) + "&limit=1").json()["total_entries"] == 5006
+
+    def test_timeline_preserves_pod_choices_and_per_series_extrema(
+        self, test_client, session, create_task_instance
+    ):
+        ti = create_task_instance(task_id="pod_choices", state=State.RUNNING)
+        dashboard = self._create_dashboard(session, ti)
+        start = pendulum.datetime(2026, 1, 1, tz="UTC")
+        metric = "ray_node_mem_used"
+        add_ray_dashboard_metric_samples(
+            dashboard=dashboard,
+            samples=[
+                {
+                    "metric_name": metric,
+                    "name": "worker",
+                    "pod_ip": f"10.0.0.{pod}",
+                    "metric_unit": "bytes" if pod == 1 else "GiB",
+                    # Keep each byte value distinct even on MySQL's single-precision FLOAT.
+                    "value": 1_000_000_000 + value * 10_000_000 if pod == 1 else pod + value,
+                    "sampled_at": start.add(seconds=i),
+                }
+                for pod in range(1, 52)
+                for i, value in enumerate([2, 1, 4, 0, 9, 3])
+            ],
+            session=session,
+        )
+        session.commit()
+        url = (
+            self._metrics_url(ti).replace("/metrics?", "/metrics/timeline?")
+            + "&max_points=4&metric_name="
+            + metric
+            + "&node_type=worker"
+        )
+        limited = test_client.get(url).json()
+        assert len(limited["samples"]) == 4
+        assert limited["series_limited"]
+        assert {point["pod_ip"] for point in limited["samples"]} == {"10.0.0.51"}
+        data = test_client.get(url.replace("max_points=4", "max_points=200")).json()
+        assert len(data["pod_ips"]) == 51
+        assert {row["pod_ip"] for row in data["samples"]} == {f"10.0.0.{i}" for i in range(2, 52)}
+        assert len(data["samples"]) == 200
+        single = test_client.get(url.replace("max_points=4", "max_points=200") + "&pod_ip=10.0.0.51").json()
+        assert [row["value"] for row in single["samples"]] == [53, 52, 55, 51, 60, 54]
+        assert [row["value"] for row in data["samples"] if row["pod_ip"] == "10.0.0.51"] == [53, 51, 60, 54]
+        selected = test_client.get(url + "&pod_ip=10.0.0.1").json()
+        assert [row["value"] for row in selected["samples"]] == [
+            1_000_000_000 + i * 10_000_000 for i in [2, 0, 9, 3]
+        ]
+
+    def test_timeline_preserves_gaps_and_simultaneous_pods(self, test_client, session, create_task_instance):
+        ti = create_task_instance(task_id="time_gaps", state=State.RUNNING)
+        dashboard = self._create_dashboard(session, ti)
+        start = pendulum.datetime(2026, 1, 1, tz="UTC")
+        metric = "ray_node_cpu_utilization"
+        add_ray_dashboard_metric_samples(
+            dashboard=dashboard,
+            samples=[
+                {
+                    "metric_name": metric,
+                    "name": "worker",
+                    "pod_ip": ip,
+                    "value": value,
+                    "sampled_at": start.add(seconds=i, microseconds=123456),
+                }
+                for ip, value in [("a", 5), ("b", 95)]
+                for i in [*range(40), *range(3600, 3640)]
+            ],
+            session=session,
+        )
+        session.commit()
+        base = self._metrics_url(ti).replace("/metrics?", "/metrics/timeline?")
+        for limit in [20, 200]:
+            data = test_client.get(base + f"&max_points={limit}").json()
+            assert len(data["samples"]) <= limit
+            assert {row["value"] for row in data["samples"][:2]} == {5, 95}
+            assert all(row["sampled_at"].endswith(".123456Z") for row in data["samples"])
+            gaps = [row for row in data["samples"] if row["break_before"]]
+            assert len(gaps) == 2
+            assert {row["pod_ip"] for row in gaps} == {"a", "b"}
+            assert all(row["sampled_at"].startswith("2026-01-01T01:00") for row in gaps)
+        assert not test_client.get(base + "&nodes_only=true").json()["samples"]
+
+    def test_timeline_bounds_series_without_changing_cards(self, test_client, session, create_task_instance):
+        ti = create_task_instance(task_id="many_names", state=State.RUNNING)
+        dashboard = self._create_dashboard(session, ti)
+        start = pendulum.datetime(2026, 1, 1, tz="UTC")
+        add_ray_dashboard_metric_samples(
+            dashboard=dashboard,
+            samples=[{"metric_name": f"counter_{i}", "sampled_at": start, "value": i} for i in range(1100)]
+            + [
+                {"metric_name": "counter_0", "pod_ip": f"pod-{i}", "value": i, "sampled_at": start}
+                for i in range(10)
+            ]
+            + [
+                {
+                    "metric_name": name,
+                    "sampled_at": start.add(seconds=1, microseconds=micros),
+                    "value": value,
+                    "metric_unit": unit,
+                }
+                for name, value, unit, micros in [
+                    ("ray_node_cpu_utilization", 97, "%", 0),
+                    ("ray_node_mem_used", 512, "MiB", 0),
+                    ("ray_node_mem_used", 1, "GiB", 0),
+                    ("ray_object_store_memory", 22, "%", 0),
+                    ("ray_object_store_memory", 3, "%", 1),
+                    ("ray_tasks", 90, None, 0),
+                    ("ray_throughput", 5, None, 0),
+                ]
+            ],
+            session=session,
+        )
+        session.commit()
+        base = self._metrics_url(ti).replace("/metrics?", "/metrics/timeline?")
+        data = test_client.get(base + "&max_points=12&include_summary=true").json()
+        assert data["series_limited"]
+        assert len(data["samples"]) <= 12
+        assert len({point["metric_name"] for point in data["samples"]}) == 3
+        assert {point["metric_name"]: point["value"] for point in data["summary"]} == {
+            "ray_node_cpu_utilization": 97,
+            "ray_node_mem_used": 1,
+            "ray_object_store_memory": 3,
+            "ray_tasks": 90,
+            "ray_throughput": 5,
+        }
+        assert test_client.get(base + "&start_date=2026-01-01").status_code == 422
+
     def test_metric_samples_filter_by_metric_node_type_and_pod_ip(
         self, test_client, session, create_task_instance
     ):
@@ -6351,8 +6537,9 @@ class TestRayDashboardActorAliveTimeline:
             session=session,
         )
 
+    @pytest.mark.parametrize("extra", ["", "&max_points=4"])
     def test_actor_alive_timeline_sums_latest_pod_samples_per_bucket(
-        self, test_client, session, create_task_instance
+        self, test_client, session, create_task_instance, extra
     ):
         ti = create_task_instance(task_id="ray_dashboard_actor_alive_timeline", state=State.RUNNING)
         dashboard = self._create_dashboard(session, ti)
@@ -6445,7 +6632,15 @@ class TestRayDashboardActorAliveTimeline:
         )
         session.commit()
 
-        response = test_client.get(self._timeline_url(ti))
+        if extra:
+            url = self._timeline_url(ti).replace("/actorAliveTimeline?", "/metrics/timeline?")
+            data = test_client.get(
+                url
+                + "&metric_name=ray_actors&actor_name=AlgoOperatorActor&state=ALIVE_RUNNING_TASKS&max_points=4"
+            ).json()
+            assert [row["value"] for row in data["samples"]] == [5, 3, 4, 6]
+
+        response = test_client.get(self._timeline_url(ti) + extra)
 
         assert response.status_code == 200, response.json()
         body = response.json()
@@ -6456,6 +6651,68 @@ class TestRayDashboardActorAliveTimeline:
                 {"sampled_at": "2026-09-19T03:20:10Z", "value": 10.0},
             ],
         }
+
+    def test_actor_buckets_preserve_peaks_gaps_and_detail(self, test_client, session, create_task_instance):
+        ti = create_task_instance(task_id="ray_actor_dense", state=State.RUNNING)
+        dashboard = self._create_dashboard(session, ti)
+        start = pendulum.datetime(2026, 9, 19, 3, 20, tz="UTC")
+        add_ray_dashboard_metric_samples(
+            dashboard=dashboard,
+            samples=[
+                {
+                    "metric_name": "ray_actors",
+                    "labels": {
+                        "ActorName": "AlgoOperatorActor",
+                        "State": "ALIVE_RUNNING_TASKS",
+                        "podIp": f"10.0.0.{pod}",
+                    },
+                    "sampled_at": start.add(seconds=index * 10 + offset),
+                    "value": 999 if offset == 1 else (50 if index == 31 else pod),
+                }
+                for index in range(100)
+                if index != 50
+                for pod in (1, 2)
+                for offset in (1, 8)
+            ],
+            session=session,
+        )
+        session.commit()
+        url = self._timeline_url(ti)
+        dashboard_id = dashboard.id
+        with assert_queries_count(1, session=session):
+            timeline = read_ray_timeline(
+                dashboard_id=dashboard_id,
+                session=session,
+                metric_name="ray_actors",
+                actor_name="AlgoOperatorActor",
+                state="ALIVE_RUNNING_TASKS",
+                max_points=20,
+                start_date=None,
+                end_date=None,
+                alive=True,
+            )
+        points = test_client.get(url + "&max_points=20").json()["points"]
+        assert [point["value"] for point in points] == [point.value for point in timeline.samples]
+        assert len(points) <= 20
+        assert max(point["value"] for point in points) == 100
+        assert points[0]["value"] == points[-1]["value"] == 3
+        assert sum(bool(point.get("break_before")) for point in points) == 1
+        detail = test_client.get(
+            url + "&max_points=20&start_date=2026-09-19T03:25:00Z&end_date=2026-09-19T03:25:29Z"
+        ).json()
+        assert [point["value"] for point in detail["points"]] == [3, 100, 3]
+        state_url = url.replace("/actorAliveTimeline?", "/metrics/timeline?")
+        result = test_client.get(
+            state_url
+            + "&metric_name=ray_actors&actor_name=AlgoOperatorActor&state=ALIVE_RUNNING_TASKS&max_points=20"
+        ).json()
+        assert result["sampled"]
+        assert len(result["samples"]) <= 20
+        assert result["pod_ips"] == ["10.0.0.1", "10.0.0.2"]
+        for ip in result["pod_ips"]:
+            rows = [point for point in result["samples"] if point["pod_ip"] == ip]
+            assert max(row["value"] for row in rows) == 50
+            assert sum(row["break_before"] for row in rows) == 1
 
     def test_actor_alive_timeline_returns_404_without_dashboard(
         self, test_client, session, create_task_instance

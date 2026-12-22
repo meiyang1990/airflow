@@ -1022,21 +1022,62 @@ export const useTaskInstanceServiceGetRayDashboardActorRankings = <TData = Commo
 * @param data.bucketSeconds
 * @param data.startDate
 * @param data.endDate
+* @param data.maxPoints
 * @param data.limit
 * @returns RayDashboardActorAliveTimelineResponse Successful Response
 * @throws ApiError
 */
-export const useTaskInstanceServiceGetRayDashboardActorAliveTimeline = <TData = Common.TaskInstanceServiceGetRayDashboardActorAliveTimelineDefaultResponse, TError = unknown, TQueryKey extends Array<unknown> = unknown[]>({ bucketSeconds, dagId, dagRunId, endDate, limit, mapIndex, startDate, taskId, tryNumber }: {
+export const useTaskInstanceServiceGetRayDashboardActorAliveTimeline = <TData = Common.TaskInstanceServiceGetRayDashboardActorAliveTimelineDefaultResponse, TError = unknown, TQueryKey extends Array<unknown> = unknown[]>({ bucketSeconds, dagId, dagRunId, endDate, limit, mapIndex, maxPoints, startDate, taskId, tryNumber }: {
   bucketSeconds?: number;
   dagId: string;
   dagRunId: string;
   endDate?: string;
   limit?: number;
   mapIndex: number;
+  maxPoints?: number;
   startDate?: string;
   taskId: string;
   tryNumber: number;
-}, queryKey?: TQueryKey, options?: Omit<UseQueryOptions<TData, TError>, "queryKey" | "queryFn">) => useQuery<TData, TError>({ queryKey: Common.UseTaskInstanceServiceGetRayDashboardActorAliveTimelineKeyFn({ bucketSeconds, dagId, dagRunId, endDate, limit, mapIndex, startDate, taskId, tryNumber }, queryKey), queryFn: () => TaskInstanceService.getRayDashboardActorAliveTimeline({ bucketSeconds, dagId, dagRunId, endDate, limit, mapIndex, startDate, taskId, tryNumber }) as TData, ...options });
+}, queryKey?: TQueryKey, options?: Omit<UseQueryOptions<TData, TError>, "queryKey" | "queryFn">) => useQuery<TData, TError>({ queryKey: Common.UseTaskInstanceServiceGetRayDashboardActorAliveTimelineKeyFn({ bucketSeconds, dagId, dagRunId, endDate, limit, mapIndex, maxPoints, startDate, taskId, tryNumber }, queryKey), queryFn: () => TaskInstanceService.getRayDashboardActorAliveTimeline({ bucketSeconds, dagId, dagRunId, endDate, limit, mapIndex, maxPoints, startDate, taskId, tryNumber }) as TData, ...options });
+/**
+* Get Ray Dashboard Metric Timeline
+* Get full-range extrema per Pod, or per metric for the dashboard overview.
+* @param data The data for the request.
+* @param data.dagId
+* @param data.dagRunId
+* @param data.taskId
+* @param data.mapIndex
+* @param data.tryNumber
+* @param data.metricName
+* @param data.nodeType
+* @param data.podIp
+* @param data.actorName
+* @param data.state
+* @param data.startDate
+* @param data.endDate
+* @param data.maxPoints
+* @param data.nodesOnly
+* @param data.includeSummary
+* @returns RayMetricTimeline Successful Response
+* @throws ApiError
+*/
+export const useTaskInstanceServiceGetRayDashboardMetricTimeline = <TData = Common.TaskInstanceServiceGetRayDashboardMetricTimelineDefaultResponse, TError = unknown, TQueryKey extends Array<unknown> = unknown[]>({ actorName, dagId, dagRunId, endDate, includeSummary, mapIndex, maxPoints, metricName, nodesOnly, nodeType, podIp, startDate, state, taskId, tryNumber }: {
+  actorName?: string;
+  dagId: string;
+  dagRunId: string;
+  endDate?: string;
+  includeSummary?: boolean;
+  mapIndex: number;
+  maxPoints?: number;
+  metricName?: string;
+  nodesOnly?: boolean;
+  nodeType?: string;
+  podIp?: string;
+  startDate?: string;
+  state?: string;
+  taskId: string;
+  tryNumber: number;
+}, queryKey?: TQueryKey, options?: Omit<UseQueryOptions<TData, TError>, "queryKey" | "queryFn">) => useQuery<TData, TError>({ queryKey: Common.UseTaskInstanceServiceGetRayDashboardMetricTimelineKeyFn({ actorName, dagId, dagRunId, endDate, includeSummary, mapIndex, maxPoints, metricName, nodesOnly, nodeType, podIp, startDate, state, taskId, tryNumber }, queryKey), queryFn: () => TaskInstanceService.getRayDashboardMetricTimeline({ actorName, dagId, dagRunId, endDate, includeSummary, mapIndex, maxPoints, metricName, nodesOnly, nodeType, podIp, startDate, state, taskId, tryNumber }) as TData, ...options });
 /**
 * Get Ray Dashboard Metric Samples
 * Get Ray Dashboard metric samples for a task instance attempt.

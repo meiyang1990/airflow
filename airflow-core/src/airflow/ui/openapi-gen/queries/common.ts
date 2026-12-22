@@ -537,17 +537,38 @@ export const UseTaskInstanceServiceGetRayDashboardActorRankingsKeyFn = ({ dagId,
 export type TaskInstanceServiceGetRayDashboardActorAliveTimelineDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getRayDashboardActorAliveTimeline>>;
 export type TaskInstanceServiceGetRayDashboardActorAliveTimelineQueryResult<TData = TaskInstanceServiceGetRayDashboardActorAliveTimelineDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
 export const useTaskInstanceServiceGetRayDashboardActorAliveTimelineKey = "TaskInstanceServiceGetRayDashboardActorAliveTimeline";
-export const UseTaskInstanceServiceGetRayDashboardActorAliveTimelineKeyFn = ({ bucketSeconds, dagId, dagRunId, endDate, limit, mapIndex, startDate, taskId, tryNumber }: {
+export const UseTaskInstanceServiceGetRayDashboardActorAliveTimelineKeyFn = ({ bucketSeconds, dagId, dagRunId, endDate, limit, mapIndex, maxPoints, startDate, taskId, tryNumber }: {
   bucketSeconds?: number;
   dagId: string;
   dagRunId: string;
   endDate?: string;
   limit?: number;
   mapIndex: number;
+  maxPoints?: number;
   startDate?: string;
   taskId: string;
   tryNumber: number;
-}, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetRayDashboardActorAliveTimelineKey, ...(queryKey ?? [{ bucketSeconds, dagId, dagRunId, endDate, limit, mapIndex, startDate, taskId, tryNumber }])];
+}, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetRayDashboardActorAliveTimelineKey, ...(queryKey ?? [{ bucketSeconds, dagId, dagRunId, endDate, limit, mapIndex, maxPoints, startDate, taskId, tryNumber }])];
+export type TaskInstanceServiceGetRayDashboardMetricTimelineDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getRayDashboardMetricTimeline>>;
+export type TaskInstanceServiceGetRayDashboardMetricTimelineQueryResult<TData = TaskInstanceServiceGetRayDashboardMetricTimelineDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
+export const useTaskInstanceServiceGetRayDashboardMetricTimelineKey = "TaskInstanceServiceGetRayDashboardMetricTimeline";
+export const UseTaskInstanceServiceGetRayDashboardMetricTimelineKeyFn = ({ actorName, dagId, dagRunId, endDate, includeSummary, mapIndex, maxPoints, metricName, nodesOnly, nodeType, podIp, startDate, state, taskId, tryNumber }: {
+  actorName?: string;
+  dagId: string;
+  dagRunId: string;
+  endDate?: string;
+  includeSummary?: boolean;
+  mapIndex: number;
+  maxPoints?: number;
+  metricName?: string;
+  nodesOnly?: boolean;
+  nodeType?: string;
+  podIp?: string;
+  startDate?: string;
+  state?: string;
+  taskId: string;
+  tryNumber: number;
+}, queryKey?: Array<unknown>) => [useTaskInstanceServiceGetRayDashboardMetricTimelineKey, ...(queryKey ?? [{ actorName, dagId, dagRunId, endDate, includeSummary, mapIndex, maxPoints, metricName, nodesOnly, nodeType, podIp, startDate, state, taskId, tryNumber }])];
 export type TaskInstanceServiceGetRayDashboardMetricSamplesDefaultResponse = Awaited<ReturnType<typeof TaskInstanceService.getRayDashboardMetricSamples>>;
 export type TaskInstanceServiceGetRayDashboardMetricSamplesQueryResult<TData = TaskInstanceServiceGetRayDashboardMetricSamplesDefaultResponse, TError = unknown> = UseQueryResult<TData, TError>;
 export const useTaskInstanceServiceGetRayDashboardMetricSamplesKey = "TaskInstanceServiceGetRayDashboardMetricSamples";

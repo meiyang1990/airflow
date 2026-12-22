@@ -28,16 +28,14 @@ import {
   LineElement,
   PointElement,
   Tooltip,
-  type ChartData,
-  type ChartOptions,
 } from "chart.js";
 import type { ChangeEvent, ReactNode } from "react";
 import { useMemo, useState } from "react";
-import { Line } from "react-chartjs-2";
 import { FiArrowRight, FiExternalLink, FiRefreshCw } from "react-icons/fi";
 import { useParams, useSearchParams } from "react-router-dom";
 
 import { useTaskInstanceServiceGetMappedTaskInstance } from "openapi/queries";
+import type { RayMetricPoint as MetricSample, RayMetricTimeline as MetricTimeline } from "openapi/requests";
 import { OpenAPI } from "openapi/requests/core/OpenAPI";
 import { SearchParamsKeys } from "src/constants/searchParams";
 import {
@@ -45,6 +43,9 @@ import {
   type RayDashboardAvailability,
   rayDashboardAvailabilityQueryKey,
 } from "src/hooks/useRayDashboardTabs";
+
+import { RayTimeline, type TimelineZoom } from "./RayTimeline";
+import { formatUtcPlus8, timeMicros, seriesPoints } from "./rayTimelineUtils";
 
 /* eslint-disable i18next/no-literal-string, max-lines */
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Filler, Tooltip, Legend);
@@ -58,23 +59,7 @@ type Snapshot = {
   source_status?: string | null;
 };
 
-type MetricSample = {
-  actor_name?: string | null;
-  id: string;
-  labels?: Record<string, unknown> | null;
-  metric_name: string;
-  metric_unit?: string | null;
-  name?: string | null;
-  pod_ip?: string | null;
-  sampled_at: string;
-  state?: string | null;
-  value: number;
-};
-
-type ActorAliveTimelinePoint = {
-  sampled_at: string;
-  value: number;
-};
+type ActorAliveTimelinePoint = { break_before?: boolean; sampled_at: string; value: number };
 
 type ActorAliveTimeline = {
   bucket_seconds: number;
@@ -181,10 +166,6 @@ const RAY_COLORS = {
   shell: "light-dark(#ffffff, #172033)",
   text: "light-dark(#1f2937, #f3f4f6)",
 };
-const CHART_COLORS = {
-  border: "#d7dce5",
-  muted: "#6b7280",
-};
 const UTC_PLUS_8_TIME_ZONE = "Asia/Shanghai";
 const TIME_LIKE_FIELD_PATTERN =
   /(?:^|_)(?:time|timestamp|date|created|updated|started|ended|sampled|collected)(?:_|$)/u;
@@ -277,43 +258,6 @@ const isRecord = (value: unknown): value is JsonRecord =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 const renderJson = (value: unknown) => JSON.stringify(value, undefined, 2);
-
-const formatUtcPlus8 = (datetime: string): string => {
-  const date = new Date(datetime);
-
-  if (isNaN(date.getTime())) {
-    return datetime;
-  }
-
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    day: "2-digit",
-    hour: "2-digit",
-    hour12: false,
-    minute: "2-digit",
-    month: "2-digit",
-    second: "2-digit",
-    timeZone: UTC_PLUS_8_TIME_ZONE,
-    year: "numeric",
-  }).formatToParts(date);
-  const partsByType = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-
-  return `${partsByType.year}-${partsByType.month}-${partsByType.day} ${partsByType.hour}:${partsByType.minute}:${partsByType.second} UTC+8`;
-};
-
-const formatUtcPlus8Time = (datetime: string): string => {
-  const date = new Date(datetime);
-
-  if (isNaN(date.getTime())) {
-    return datetime;
-  }
-
-  return new Intl.DateTimeFormat("en-CA", {
-    hour: "2-digit",
-    hour12: false,
-    minute: "2-digit",
-    timeZone: UTC_PLUS_8_TIME_ZONE,
-  }).format(date);
-};
 
 const formatValue = (value: unknown): string => {
   if (value === undefined || value === null || value === "") {
@@ -655,8 +599,8 @@ const getMetricSamplesByPattern = (samples: Array<MetricSample>, pattern: RegExp
   samples.filter((sample) => pattern.test(sample.metric_name.toLowerCase()));
 
 const getLatestMetricSample = (samples: Array<MetricSample>, pattern: RegExp) =>
-  getMetricSamplesByPattern(samples, pattern).sort((left, right) =>
-    right.sampled_at.localeCompare(left.sampled_at),
+  getMetricSamplesByPattern(samples, pattern).sort(
+    (left, right) => timeMicros(right.sampled_at) - timeMicros(left.sampled_at),
   )[0];
 
 const getPeakMetricSample = (samples: Array<MetricSample>, pattern: RegExp) =>
@@ -671,22 +615,6 @@ const formatMetricSample = (sample: MetricSample | undefined) =>
       ? formatMemoryValue(sample.value, sample.metric_unit)
       : formatMetricValue(sample.value, sample.metric_unit);
 
-const getMetricLabel = (sample: MetricSample, keys: Array<string>) => {
-  const { labels } = sample;
-
-  if (labels === undefined || labels === null) {
-    return undefined;
-  }
-
-  return keys
-    .map((key) => labels[key])
-    .find((value): value is number | string => typeof value === "string" || typeof value === "number")
-    ?.toString();
-};
-
-const getMetricPodIp = (sample: MetricSample) =>
-  sample.pod_ip ?? getMetricLabel(sample, ["pod_ip", "podIP", "pod", "instance", "node", "NodeID"]);
-
 const getLatestNodeCountSample = (
   samples: Array<MetricSample>,
   metricName: typeof RAY_CLUSTER_ACTIVE_NODES_METRIC_NAME | typeof RAY_CLUSTER_PENDING_NODES_METRIC_NAME,
@@ -694,7 +622,7 @@ const getLatestNodeCountSample = (
 ) =>
   samples
     .filter((sample) => sample.metric_name === metricName && sample.name === nodeName)
-    .sort((left, right) => right.sampled_at.localeCompare(left.sampled_at))[0];
+    .sort((left, right) => timeMicros(right.sampled_at) - timeMicros(left.sampled_at))[0];
 
 const getNodeCountSamples = (
   samples: Array<MetricSample>,
@@ -703,7 +631,7 @@ const getNodeCountSamples = (
 ) =>
   samples
     .filter((sample) => sample.metric_name === metricName && sample.name === nodeName)
-    .sort((left, right) => left.sampled_at.localeCompare(right.sampled_at));
+    .sort((left, right) => timeMicros(left.sampled_at) - timeMicros(right.sampled_at));
 
 const getRowsFromPayload = (payload: unknown): Array<JsonRecord> => {
   if (Array.isArray(payload)) {
@@ -736,45 +664,82 @@ const getPeakActorAliveCount = (timeline?: ActorAliveTimeline) =>
 
 const getLatestActorAliveCount = (timeline?: ActorAliveTimeline) => timeline?.points.at(-1)?.value ?? 0;
 
-const getMetricSampleBucket = (sample: MetricSample, bucketSeconds: number) => {
-  const timestamp = Date.parse(sample.sampled_at);
+const timelineUrl = ({
+  dagId,
+  mapIndex,
+  runId,
+  taskId,
+}: {
+  dagId: string;
+  mapIndex: number;
+  runId: string;
+  taskId: string;
+}) =>
+  `${OpenAPI.BASE}/api/v2/dags/${encodeURIComponent(dagId)}/dagRuns/${encodeURIComponent(runId)}/taskInstances/${encodeURIComponent(taskId)}/${mapIndex}/rayDashboard`;
 
-  if (Number.isNaN(timestamp)) {
-    return sample.sampled_at;
-  }
+// Keep the full interval for summary cards and Pod choices while zooming into a separate query.
+const useTimelineRead = <T extends ActorAliveTimeline | MetricTimeline>(
+  url: string,
+  params: Record<string, number | string | undefined>,
+  { enabled, podIp, refreshToken = 0 }: { enabled: boolean; podIp?: string; refreshToken?: number },
+) => {
+  type Range = { end_date: string; start_date: string };
+  const scope = JSON.stringify([url, params, podIp]);
+  const [selection, setSelection] = useState<{ range: Range; scope: string }>();
+  const range = selection?.scope === scope ? selection.range : undefined;
+  const setRange = (next?: Range) => setSelection(next === undefined ? undefined : { range: next, scope });
+  const baseKey = ["ray-timeline", url, params, refreshToken];
+  const load = (signal: AbortSignal, filters?: Record<string, string | undefined>) =>
+    axios
+      .get<T>(url, { params: { ...params, max_points: 1000, ...filters }, signal })
+      .then((response) => response.data);
+  const base = useQuery({
+    enabled,
+    queryFn: ({ signal }) => load(signal),
+    queryKey: baseKey,
+    ...MANUAL_REFRESH_QUERY_OPTIONS,
+  });
+  const detail = useQuery({
+    enabled: enabled && (range !== undefined || podIp !== undefined),
+    gcTime: 0,
+    queryFn: ({ signal }) => load(signal, { ...range, include_summary: undefined, pod_ip: podIp }),
+    queryKey: [...baseKey, "detail", range, podIp],
+    ...MANUAL_REFRESH_QUERY_OPTIONS,
+  });
+  const empty =
+    detail.data !== undefined &&
+    ("samples" in detail.data ? detail.data.samples : detail.data.points).length === 0;
+  const view = detail.data ?? base.data;
+  const bucketMs = ACTOR_TIMELINE_BUCKET_SECONDS * 1000;
 
-  return new Date(Math.floor(timestamp / (bucketSeconds * 1000)) * bucketSeconds * 1000).toISOString();
-};
+  const zoom: TimelineZoom = {
+    active: range !== undefined,
+    message: detail.isError ? "查询失败，请重试" : empty ? "该时间范围内没有样本" : undefined,
+    onRange: (next) => {
+      if (next !== undefined && (params.bucket_seconds !== undefined || params.actor_name !== undefined)) {
+        // Include complete actor buckets so a partial sum cannot replace the original count.
+        const first = Math.floor(Date.parse(next.start_date) / bucketMs) * bucketMs;
+        const afterLast = (Math.floor(Date.parse(next.end_date) / bucketMs) + 1) * bucketMs;
 
-const getBucketedPodMetricSamples = (
-  samples: Array<MetricSample>,
-  bucketSeconds: number,
-): Array<MetricSample> => {
-  const latestSampleByBucketAndPod = samples.reduce<Map<string, MetricSample>>((result, sample) => {
-    const podIp = getMetricPodIp(sample);
+        setRange({
+          end_date: new Date(afterLast - 1).toISOString().replace(".999Z", ".999999Z"),
+          start_date: new Date(first).toISOString(),
+        });
+      } else {
+        setRange(next);
+      }
+    },
+  };
 
-    if (podIp === undefined) {
-      return result;
-    }
-
-    const bucket = getMetricSampleBucket(sample, bucketSeconds);
-    const key = `${bucket}:${podIp}`;
-    const currentSample = result.get(key);
-
-    if (
-      currentSample === undefined ||
-      sample.sampled_at.localeCompare(currentSample.sampled_at) > 0 ||
-      (sample.sampled_at === currentSample.sampled_at && sample.id.localeCompare(currentSample.id) > 0)
-    ) {
-      result.set(key, { ...sample, sampled_at: bucket });
-    }
-
-    return result;
-  }, new Map<string, MetricSample>());
-
-  return [...latestSampleByBucketAndPod.values()].sort((left, right) =>
-    left.sampled_at.localeCompare(right.sampled_at),
-  );
+  return {
+    data: base.data,
+    detailError: detail.isError,
+    isError: base.isError,
+    isFetching: base.isFetching || detail.isFetching,
+    refetch: base.refetch,
+    view,
+    zoom,
+  };
 };
 
 const getJobRows = (dashboard: RayDashboardAvailability["dashboard"], payload: unknown) => {
@@ -1127,115 +1092,52 @@ const GenericSectionTable = ({
   );
 };
 
-const getMetricChartSeriesKey = (sample: MetricSample, groupByPodIp: boolean) =>
-  groupByPodIp ? getMetricPodIp(sample) : sample.metric_name;
+const RestoreTimeline = ({ zoom }: { readonly zoom: TimelineZoom }) =>
+  zoom.active === true ? (
+    <Button onClick={() => zoom.onRange(undefined)} size="xs">
+      恢复全部时间
+    </Button>
+  ) : undefined;
 
 const MetricChart = ({
   groupByPodIp = false,
-  maxSeries = 4,
   samples,
+  zoom,
 }: {
   readonly groupByPodIp?: boolean;
-  readonly maxSeries?: number;
   readonly samples: Array<MetricSample>;
+  readonly zoom: TimelineZoom;
 }) => {
-  const seriesKeys = [
-    ...new Set(
-      samples
-        .map((sample) => getMetricChartSeriesKey(sample, groupByPodIp))
-        .filter((value): value is string => value !== undefined),
-    ),
-  ].slice(0, maxSeries);
-  const labels = [...new Set(samples.map((sample) => sample.sampled_at))].sort();
-  const colors = ["#2563eb", "#16a34a", "#d97706", "#7c3aed"];
-  const chartUnitsBySeriesKey = Object.fromEntries(
-    seriesKeys.map((seriesKey) => [
-      seriesKey,
-      samples.some(
-        (sample) =>
-          getMetricChartSeriesKey(sample, groupByPodIp) === seriesKey && isMemoryMetricSample(sample),
-      )
-        ? getMemoryChartUnit(
-            samples.filter((sample) => getMetricChartSeriesKey(sample, groupByPodIp) === seriesKey),
-            samples.find((sample) => getMetricChartSeriesKey(sample, groupByPodIp) === seriesKey)
-              ?.metric_name ?? "",
-          )
-        : undefined,
-    ]),
-  );
-  const data: ChartData<"line"> = {
-    datasets: seriesKeys.map((seriesKey, index) => ({
-      backgroundColor: `${colors[index] ?? colors[0]}22`,
-      borderColor: colors[index] ?? colors[0],
-      data: labels.map((label) =>
-        getMetricChartValue(
-          samples.find(
-            (sample) =>
-              getMetricChartSeriesKey(sample, groupByPodIp) === seriesKey && sample.sampled_at === label,
-          ),
-          chartUnitsBySeriesKey[seriesKey],
-        ),
-      ),
+  const series = new Map<string, Array<MetricSample>>();
+
+  for (const sample of samples) {
+    const key = JSON.stringify([sample.metric_name, sample.pod_ip, sample.name]);
+    const rows = series.get(key) ?? [];
+
+    rows.push(sample);
+    series.set(key, rows);
+  }
+  const datasets = [...series.values()].map((rows, index) => {
+    const [sample] = rows;
+    const metric = sample?.metric_name ?? "";
+    const unit = rows.some(isMemoryMetricSample) ? getMemoryChartUnit(rows, metric) : undefined;
+    const label = groupByPodIp
+      ? (sample?.pod_ip ?? metric)
+      : [metric, sample?.pod_ip, sample?.name].filter(Boolean).join(" · ");
+    const color = index === 0 ? "#2563eb" : `hsl(${(index * 137.5) % 360} 70% 43%)`;
+
+    return {
+      backgroundColor: color,
+      borderColor: color,
+      data: seriesPoints(rows.map((row) => ({ ...row, value: getMetricChartValue(row, unit) }))),
       fill: false,
-      label:
-        chartUnitsBySeriesKey[seriesKey] === undefined
-          ? seriesKey
-          : `${seriesKey} (${chartUnitsBySeriesKey[seriesKey]})`,
-      pointRadius: 2,
-      tension: 0.25,
-    })),
-    labels,
-  };
-  const options: ChartOptions<"line"> = {
-    maintainAspectRatio: false,
-    plugins: {
-      legend: {
-        display: true,
-        labels: {
-          boxHeight: 3,
-          boxWidth: 18,
-          color: CHART_COLORS.muted,
-          font: {
-            size: 12,
-          },
-        },
-        position: "bottom",
-      },
-      tooltip: {
-        callbacks: {
-          title: (items) => formatUtcPlus8(String(labels[items[0]?.dataIndex ?? 0] ?? "")),
-        },
-        intersect: false,
-        mode: "index",
-      },
-    },
-    responsive: true,
-    scales: {
-      x: {
-        grid: {
-          color: CHART_COLORS.border,
-        },
-        ticks: {
-          callback: (value) => formatUtcPlus8(String(labels[Number(value)] ?? value)),
-          color: CHART_COLORS.muted,
-          maxRotation: 0,
-        },
-      },
-      y: {
-        beginAtZero: true,
-        grid: {
-          color: CHART_COLORS.border,
-        },
-        ticks: {
-          color: CHART_COLORS.muted,
-        },
-      },
-    },
-  };
+      label: unit === undefined ? label : `${label} (${unit})`,
+    };
+  });
 
   return (
-    <Box {...PANEL_BORDER} h="226px" p={2} w="100%">
-      <Line data={data} options={options} />
+    <Box {...PANEL_BORDER} h="360px" p={2} w="100%">
+      <RayTimeline data={{ datasets }} showLegend zoom={zoom} />
     </Box>
   );
 };
@@ -1268,23 +1170,6 @@ const getPodMetricSamples = (samples: Array<MetricSample>, metric: string) => {
 const getPodTimelineMetricName = (metric: string) =>
   POD_TIMELINE_METRICS.find((option) => option.value === metric)?.metricName ??
   RAY_NODE_CPU_UTILIZATION_METRIC_NAME;
-
-const getTopPodIpsByPeakValue = (samples: Array<MetricSample>, limit: number) => {
-  const peakValueByPodIp = samples.reduce<Map<string, number>>((result, sample) => {
-    const podIp = getMetricPodIp(sample);
-
-    if (podIp !== undefined) {
-      result.set(podIp, Math.max(result.get(podIp) ?? Number.NEGATIVE_INFINITY, sample.value));
-    }
-
-    return result;
-  }, new Map<string, number>());
-
-  return [...peakValueByPodIp.entries()]
-    .sort((left, right) => right[1] - left[1])
-    .slice(0, limit)
-    .map(([podIp]) => podIp);
-};
 
 const OverviewSelect = ({
   children,
@@ -1324,62 +1209,24 @@ const OverviewSelect = ({
 const ActorAliveTimeline = ({
   actorAliveTimeline,
   isFetching,
+  zoom,
 }: {
   readonly actorAliveTimeline?: ActorAliveTimeline;
   readonly isFetching: boolean;
+  readonly zoom: TimelineZoom;
 }) => {
   const points = actorAliveTimeline?.points ?? [];
-  const labels = points.map((point) => point.sampled_at);
-  const data: ChartData<"line"> = {
+
+  const data = {
     datasets: [
       {
         backgroundColor: `${RAY_COLORS.blue}22`,
         borderColor: RAY_COLORS.blue,
-        data: points.map((point) => point.value),
+        data: seriesPoints(points),
         fill: true,
         label: "Alive actors",
-        pointRadius: 2,
-        tension: 0.25,
       },
     ],
-    labels,
-  };
-  const options: ChartOptions<"line"> = {
-    maintainAspectRatio: false,
-    plugins: {
-      legend: {
-        display: false,
-      },
-      tooltip: {
-        callbacks: {
-          title: (items) => formatUtcPlus8(labels[items[0]?.dataIndex ?? 0] ?? ""),
-        },
-        intersect: false,
-        mode: "index",
-      },
-    },
-    responsive: true,
-    scales: {
-      x: {
-        grid: {
-          color: CHART_COLORS.border,
-        },
-        ticks: {
-          callback: (value) => formatUtcPlus8Time(labels[Number(value)] ?? String(value)),
-          color: CHART_COLORS.muted,
-          maxRotation: 0,
-        },
-      },
-      y: {
-        beginAtZero: true,
-        grid: {
-          color: CHART_COLORS.border,
-        },
-        ticks: {
-          color: CHART_COLORS.muted,
-        },
-      },
-    },
   };
 
   return (
@@ -1391,19 +1238,22 @@ const ActorAliveTimeline = ({
       }
       title="Alive actors over time"
     >
+      <RestoreTimeline zoom={zoom} />
       {points.length === 0 ? (
         <Box {...PANEL_BORDER} h="260px" p={3}>
           <Text color={RAY_COLORS.muted}>暂无匹配的 Alive actor timeline data。</Text>
         </Box>
       ) : (
-        <Box {...PANEL_BORDER} h="320px" p="12px 14px 28px 54px" position="relative">
+        <Box {...PANEL_BORDER} p="12px 14px 28px 54px" position="relative">
           <Text color={RAY_COLORS.muted} fontSize="12px" left="12px" position="absolute" top="12px">
             actors
           </Text>
           <Text bottom="6px" color={RAY_COLORS.muted} fontSize="12px" position="absolute" right="14px">
-            time
+            拖动框选放大，双击恢复 · <span>time</span> (UTC+8)
           </Text>
-          <Line data={data} options={options} />
+          <Box h="360px">
+            <RayTimeline data={data} zoom={zoom} />
+          </Box>
         </Box>
       )}
     </SectionFrame>
@@ -1430,41 +1280,26 @@ const ActorStateTimeline = ({
   const [selectedState, setSelectedState] = useState<(typeof ACTOR_STATE_OPTIONS)[number]>(
     ACTOR_STATE_OPTIONS[0],
   );
-  const { data: actorMetricSamples, isFetching } = useQuery({
-    enabled,
-    queryFn: () =>
-      axios
-        .get<{ samples: Array<MetricSample>; total_entries: number }>(
-          `${OpenAPI.BASE}/api/v2/dags/${encodeURIComponent(dagId)}/dagRuns/${encodeURIComponent(
-            runId,
-          )}/taskInstances/${encodeURIComponent(taskId)}/${mapIndex}/rayDashboard/metrics`,
-          {
-            params: {
-              actor_name: ALGO_OPERATOR_ACTOR_NAME,
-              limit: 5000,
-              metric_name: RAY_ACTORS_METRIC_NAME,
-              state: selectedState,
-              try_number: tryNumber,
-            },
-          },
-        )
-        .then((response) => response.data),
-    queryKey: [
-      "ray-dashboard-actor-state-metrics",
-      dagId,
-      runId,
-      taskId,
-      mapIndex,
-      tryNumber,
-      selectedState,
-      refreshToken,
-    ],
-    ...MANUAL_REFRESH_QUERY_OPTIONS,
-  });
-  const bucketedSamples = useMemo(
-    () => getBucketedPodMetricSamples(actorMetricSamples?.samples ?? [], ACTOR_TIMELINE_BUCKET_SECONDS),
-    [actorMetricSamples?.samples],
+  const {
+    isError,
+    isFetching,
+    view: actorMetricSamples,
+    zoom,
+  } = useTimelineRead<MetricTimeline>(
+    `${timelineUrl({ dagId, mapIndex, runId, taskId })}/metrics/timeline`,
+    {
+      actor_name: ALGO_OPERATOR_ACTOR_NAME,
+      metric_name: RAY_ACTORS_METRIC_NAME,
+      state: selectedState,
+      try_number: tryNumber,
+    },
+    { enabled, refreshToken },
   );
+  const bucketMs = ACTOR_TIMELINE_BUCKET_SECONDS * 1000;
+  const bucketedSamples = (actorMetricSamples?.samples ?? []).map((sample) => ({
+    ...sample,
+    sampled_at: new Date(Math.floor(Date.parse(sample.sampled_at) / bucketMs) * bucketMs).toISOString(),
+  }));
 
   return (
     <SectionFrame
@@ -1478,7 +1313,10 @@ const ActorStateTimeline = ({
       <SimpleGrid columns={{ base: 1, md: 3 }} gap={3} mb={3}>
         <OverviewSelect
           label="actor状态"
-          onChange={(value) => setSelectedState(value as typeof selectedState)}
+          onChange={(value) => {
+            zoom.onRange(undefined);
+            setSelectedState(value as typeof selectedState);
+          }}
           value={selectedState}
         >
           {ACTOR_STATE_OPTIONS.map((state) => (
@@ -1488,19 +1326,23 @@ const ActorStateTimeline = ({
           ))}
         </OverviewSelect>
       </SimpleGrid>
-      {bucketedSamples.length === 0 ? (
+      <RestoreTimeline zoom={zoom} />
+      {actorMetricSamples?.series_limited === true ? <Text>仅展示部分 Actor 序列。</Text> : undefined}
+      {isError ? (
+        <Text role="alert">指标加载失败，请刷新重试。</Text>
+      ) : bucketedSamples.length === 0 ? (
         <Box {...PANEL_BORDER} h="260px" p={3}>
           <Text color={RAY_COLORS.muted}>暂无匹配的 Actor metric samples。</Text>
         </Box>
       ) : (
-        <Box {...PANEL_BORDER} h="320px" p="12px 14px 28px 54px" position="relative">
+        <Box {...PANEL_BORDER} p="12px 14px 28px 54px" position="relative">
           <Text color={RAY_COLORS.muted} fontSize="12px" left="12px" position="absolute" top="12px">
             value
           </Text>
           <Text bottom="6px" color={RAY_COLORS.muted} fontSize="12px" position="absolute" right="14px">
-            time
+            拖动框选放大，双击恢复 · <span>time</span> (UTC+8)
           </Text>
-          <MetricChart groupByPodIp maxSeries={50} samples={bucketedSamples} />
+          <MetricChart groupByPodIp samples={bucketedSamples} zoom={zoom} />
         </Box>
       )}
     </SectionFrame>
@@ -1545,82 +1387,72 @@ const OverviewPodMetricTimeline = ({
   const [selectedMetric, setSelectedMetric] = useState("cpu");
   const [selectedPodIp, setSelectedPodIp] = useState("all");
   const selectedMetricName = getPodTimelineMetricName(selectedMetric);
-  const { data: podMetricSamples } = useQuery({
-    enabled,
-    queryFn: () =>
-      axios
-        .get<{ samples: Array<MetricSample>; total_entries: number }>(
-          `${OpenAPI.BASE}/api/v2/dags/${encodeURIComponent(dagId)}/dagRuns/${encodeURIComponent(
-            runId,
-          )}/taskInstances/${encodeURIComponent(taskId)}/${mapIndex}/rayDashboard/metrics`,
-          {
-            params: {
-              limit: 5000,
-              metric_name: selectedMetricName,
-              node_type: selectedNodeType,
-              try_number: tryNumber,
-            },
-          },
-        )
-        .then((response) => response.data),
-    queryKey: [
-      "ray-dashboard-overview-pod-metrics",
-      dagId,
-      runId,
-      taskId,
-      mapIndex,
-      tryNumber,
-      selectedNodeType,
-      selectedMetricName,
-      refreshToken,
-    ],
-    ...MANUAL_REFRESH_QUERY_OPTIONS,
-  });
-  const metricSamples = useMemo(
-    () => getPodMetricSamples(podMetricSamples?.samples ?? [], selectedMetric),
-    [podMetricSamples?.samples, selectedMetric],
+  const {
+    data: allPods,
+    detailError,
+    isError,
+    isFetching,
+    view,
+    zoom,
+  } = useTimelineRead<MetricTimeline>(
+    `${timelineUrl({ dagId, mapIndex, runId, taskId })}/metrics/timeline`,
+    { metric_name: selectedMetricName, node_type: selectedNodeType, try_number: tryNumber },
+    { enabled, podIp: selectedPodIp === "all" ? undefined : selectedPodIp, refreshToken },
   );
-  const podIps = useMemo(
-    () => [
-      ...new Set(metricSamples.map(getMetricPodIp).filter((value): value is string => value !== undefined)),
-    ],
-    [metricSamples],
+  const timelineSamples = useMemo(
+    () =>
+      getPodMetricSamples(view?.samples ?? [], selectedMetric).filter(
+        (sample) => selectedPodIp === "all" || sample.pod_ip === selectedPodIp,
+      ),
+    [view, selectedMetric, selectedPodIp],
   );
-  const effectivePodIp = selectedPodIp === "all" || podIps.includes(selectedPodIp) ? selectedPodIp : "all";
-  const timelineSamples = useMemo(() => {
-    if (effectivePodIp !== "all") {
-      return metricSamples.filter((sample) => getMetricPodIp(sample) === effectivePodIp);
-    }
-
-    const topPodIps = new Set(getTopPodIpsByPeakValue(metricSamples, 50));
-
-    return metricSamples.filter((sample) => {
-      const podIp = getMetricPodIp(sample);
-
-      return podIp !== undefined && topPodIps.has(podIp);
-    });
-  }, [effectivePodIp, metricSamples]);
+  const podIps = allPods?.pod_ips ?? [];
+  const resetFilters = () => {
+    setSelectedPodIp("all");
+    zoom.onRange(undefined);
+  };
 
   return (
     <Box aria-label="Pod metric timeline">
       <OverviewSectionTitle>Pod metric timeline</OverviewSectionTitle>
       <Box {...PANEL_BORDER} bg={RAY_COLORS.panel} p={3}>
         <SimpleGrid columns={{ base: 1, md: 3 }} gap={3} mb={3}>
-          <OverviewSelect label="Node type" onChange={setSelectedNodeType} value={selectedNodeType}>
+          <OverviewSelect
+            label="Node type"
+            onChange={(value) => {
+              resetFilters();
+              setSelectedNodeType(value);
+            }}
+            value={selectedNodeType}
+          >
             {POD_TIMELINE_NODE_TYPES.map((nodeType) => (
               <option key={nodeType} value={nodeType}>
                 {nodeType}
               </option>
             ))}
           </OverviewSelect>
-          <OverviewSelect label="Metric" onChange={setSelectedMetric} value={selectedMetric}>
+          <OverviewSelect
+            label="Metric"
+            onChange={(value) => {
+              resetFilters();
+              setSelectedMetric(value);
+            }}
+            value={selectedMetric}
+          >
             {POD_TIMELINE_METRICS.map((metric) => (
               <option key={metric.value} value={metric.value}>
                 {metric.label}
               </option>
             ))}
           </OverviewSelect>
-          <OverviewSelect label="pod_ip" onChange={setSelectedPodIp} value={effectivePodIp}>
+          <OverviewSelect
+            label="pod_ip"
+            onChange={(value) => {
+              zoom.onRange(undefined);
+              setSelectedPodIp(value);
+            }}
+            value={selectedPodIp}
+          >
             <option value="all">all</option>
             {podIps.map((podIp) => (
               <option key={podIp} value={podIp}>
@@ -1629,19 +1461,24 @@ const OverviewPodMetricTimeline = ({
             ))}
           </OverviewSelect>
         </SimpleGrid>
-        {timelineSamples.length === 0 ? (
+        {isFetching ? <Spinner size="sm" /> : undefined}
+        <RestoreTimeline zoom={zoom} />
+        {view?.series_limited === true ? <Text>仅展示部分序列，可选择单个 Pod 查看。</Text> : undefined}
+        {isError || detailError ? (
+          <Text role="alert">指标加载失败，请刷新重试。</Text>
+        ) : timelineSamples.length === 0 ? (
           <Box {...PANEL_BORDER} h="260px" p={3}>
             <Text color={RAY_COLORS.muted}>暂无匹配的 Pod metric samples。</Text>
           </Box>
         ) : (
-          <Box {...PANEL_BORDER} h="260px" p="12px 14px 28px 54px" position="relative">
+          <Box {...PANEL_BORDER} p="12px 14px 28px 54px" position="relative">
             <Text color={RAY_COLORS.muted} fontSize="12px" left="12px" position="absolute" top="12px">
               {timelineSamples[0]?.metric_unit ?? ""}
             </Text>
             <Text bottom="6px" color={RAY_COLORS.muted} fontSize="12px" position="absolute" right="14px">
-              time
+              拖动框选放大，双击恢复 · <span>time</span> (UTC+8)
             </Text>
-            <MetricChart groupByPodIp maxSeries={50} samples={timelineSamples} />
+            <MetricChart groupByPodIp key={selectedMetric} samples={timelineSamples} zoom={zoom} />
           </Box>
         )}
       </Box>
@@ -1766,13 +1603,12 @@ const OverviewLegend = ({
 const NodeCountOverviewChart = ({
   activeSamples,
   pendingSamples,
+  zoom,
 }: {
   readonly activeSamples: Array<MetricSample>;
   readonly pendingSamples: Array<MetricSample>;
+  readonly zoom: TimelineZoom;
 }) => {
-  const labels = [
-    ...new Set([...activeSamples, ...pendingSamples].map((sample) => sample.sampled_at)),
-  ].sort();
   const maxNodeCount = Math.max(
     0,
     ...activeSamples.map((sample) => sample.value),
@@ -1780,84 +1616,37 @@ const NodeCountOverviewChart = ({
   );
   const tickStepSize = Math.max(1, Math.ceil(maxNodeCount / 4));
   const yMax = Math.max(1, Math.ceil(maxNodeCount / tickStepSize) * tickStepSize);
-  const data: ChartData<"line"> = {
+  const data = {
     datasets: [
       {
         backgroundColor: "#4b8fe233",
         borderColor: "#4b8fe2",
-        data: labels.map(
-          (label) => activeSamples.find((sample) => sample.sampled_at === label)?.value ?? Number.NaN,
-        ),
+        data: seriesPoints(activeSamples),
         fill: true,
         label: "active-worker",
-        pointRadius: 2,
-        tension: 0.25,
       },
       {
         backgroundColor: "#e87d3233",
         borderColor: "#e87d32",
-        data: labels.map(
-          (label) => pendingSamples.find((sample) => sample.sampled_at === label)?.value ?? Number.NaN,
-        ),
+        data: seriesPoints(pendingSamples),
         fill: false,
         label: "pending-worker",
-        pointRadius: 2,
-        tension: 0.25,
       },
     ],
-    labels,
-  };
-  const options: ChartOptions<"line"> = {
-    maintainAspectRatio: false,
-    plugins: {
-      legend: {
-        display: false,
-      },
-      tooltip: {
-        callbacks: {
-          label: (item) => `${item.dataset.label ?? ""}: ${formatValue(item.parsed.y)} nodes`,
-          title: (items) => formatUtcPlus8(String(labels[items[0]?.dataIndex ?? 0] ?? "")),
-        },
-        intersect: false,
-        mode: "index",
-      },
-    },
-    responsive: true,
-    scales: {
-      x: {
-        grid: {
-          color: CHART_COLORS.border,
-        },
-        ticks: {
-          callback: (value) => formatUtcPlus8Time(String(labels[Number(value)] ?? value)),
-          color: CHART_COLORS.muted,
-          maxRotation: 0,
-        },
-      },
-      y: {
-        beginAtZero: true,
-        grid: {
-          color: CHART_COLORS.border,
-        },
-        max: yMax,
-        ticks: {
-          callback: (value) => `${formatValue(value)} nodes`,
-          color: CHART_COLORS.muted,
-          stepSize: tickStepSize,
-        },
-      },
-    },
   };
 
   return (
-    <Box h="186px" mt={1}>
-      {labels.length === 0 ? (
-        <Flex alignItems="center" color={RAY_COLORS.muted} fontSize="13px" h="100%" justifyContent="center">
-          No node metrics yet.
-        </Flex>
-      ) : (
-        <Line data={data} options={options} />
-      )}
+    <Box mt={1}>
+      <RestoreTimeline zoom={zoom} />
+      <Box h="186px">
+        {activeSamples.length + pendingSamples.length === 0 ? (
+          <Flex alignItems="center" color={RAY_COLORS.muted} fontSize="13px" h="100%" justifyContent="center">
+            No node metrics yet.
+          </Flex>
+        ) : (
+          <RayTimeline data={data} nodes={{ max: yMax, stepSize: tickStepSize }} zoom={zoom} />
+        )}
+      </Box>
     </Box>
   );
 };
@@ -1972,50 +1761,36 @@ export const RayDashboard = () => {
     ...MANUAL_REFRESH_QUERY_OPTIONS,
   });
 
+  const url = timelineUrl({ dagId, mapIndex: parsedMapIndex, runId, taskId });
+  const ready = availability !== undefined && tryNumber !== undefined;
   const {
     data: metricSamples,
+    isError: metricReadFailed,
     isFetching: isFetchingMetricSamples,
     refetch: refetchMetricSamples,
-  } = useQuery({
-    enabled: availability !== undefined && tryNumber !== undefined,
-    queryFn: () =>
-      axios
-        .get<{ samples: Array<MetricSample>; total_entries: number }>(
-          `${OpenAPI.BASE}/api/v2/dags/${encodeURIComponent(dagId)}/dagRuns/${encodeURIComponent(
-            runId,
-          )}/taskInstances/${encodeURIComponent(taskId)}/${parsedMapIndex}/rayDashboard/metrics`,
-          {
-            params: { limit: 5000, try_number: tryNumber },
-          },
-        )
-        .then((response) => response.data),
-    queryKey: ["ray-dashboard-metrics", dagId, runId, taskId, parsedMapIndex, tryNumber],
-    ...MANUAL_REFRESH_QUERY_OPTIONS,
-  });
-
+    view: metricView,
+    zoom: metricZoom,
+  } = useTimelineRead<MetricTimeline>(
+    `${url}/metrics/timeline`,
+    {
+      include_summary: selectedSection === "metrics" || selectedSection === "tasks" ? 1 : undefined,
+      nodes_only: selectedSection === "overview" ? 1 : undefined,
+      try_number: tryNumber,
+    },
+    { enabled: ready && ["jobs", "metrics", "overview", "tasks"].includes(selectedSection) },
+  );
   const {
     data: actorAliveTimeline,
+    isError: aliveReadFailed,
     isFetching: isFetchingActorAliveTimeline,
     refetch: refetchActorAliveTimeline,
-  } = useQuery({
-    enabled: availability !== undefined && tryNumber !== undefined,
-    queryFn: () =>
-      axios
-        .get<ActorAliveTimeline>(
-          `${OpenAPI.BASE}/api/v2/dags/${encodeURIComponent(dagId)}/dagRuns/${encodeURIComponent(
-            runId,
-          )}/taskInstances/${encodeURIComponent(taskId)}/${parsedMapIndex}/rayDashboard/actorAliveTimeline`,
-          {
-            params: {
-              bucket_seconds: 10,
-              try_number: tryNumber,
-            },
-          },
-        )
-        .then((response) => response.data),
-    queryKey: ["ray-dashboard-actor-alive-timeline", dagId, runId, taskId, parsedMapIndex, tryNumber],
-    ...MANUAL_REFRESH_QUERY_OPTIONS,
-  });
+    view: aliveView,
+    zoom: aliveZoom,
+  } = useTimelineRead<ActorAliveTimeline>(
+    `${url}/actorAliveTimeline`,
+    { bucket_seconds: 10, try_number: tryNumber },
+    { enabled: ready },
+  );
 
   const latestSnapshots = useMemo(
     () =>
@@ -2053,7 +1828,7 @@ export const RayDashboard = () => {
     );
   }
 
-  const { dashboard, sections } = availability;
+  const { dashboard, metrics: metricNames, sections } = availability;
   const availableSections = SECTION_ORDER.filter((section) => sections.includes(section));
   const activeSection = selectedSection;
   const showSectionSummary = activeSection !== "overview" && activeSection !== "actors";
@@ -2071,8 +1846,7 @@ export const RayDashboard = () => {
     clusterResourceTotals.objectStoreMemory,
     clusterAvailableResources.objectStoreMemory,
   );
-  const samples = metricSamples?.samples ?? [];
-  const metricNames = [...new Set(samples.map((sample) => sample.metric_name))];
+  const samples = metricSamples?.summary ?? metricSamples?.samples ?? [];
   const allSnapshots = snapshots?.snapshots ?? [];
   const taskRows = getRowsFromPayload(snapshotBySection.tasks?.payload);
   const peakTaskRows = getPeakRowsFromSnapshots(allSnapshots, "tasks");
@@ -2120,12 +1894,12 @@ export const RayDashboard = () => {
   const activeWorkerNodeCount = activeWorkerNodeSample?.value;
   const pendingWorkerNodeCount = pendingWorkerNodeSample?.value;
   const activeWorkerNodeSamples = getNodeCountSamples(
-    samples,
+    metricView?.samples ?? [],
     RAY_CLUSTER_ACTIVE_NODES_METRIC_NAME,
     "worker",
   );
   const pendingWorkerNodeSamples = getNodeCountSamples(
-    samples,
+    metricView?.samples ?? [],
     RAY_CLUSTER_PENDING_NODES_METRIC_NAME,
     "worker",
   );
@@ -2148,9 +1922,15 @@ export const RayDashboard = () => {
     "tasks",
   ].includes(activeSection);
   const refreshDashboard = async () => {
+    metricZoom.onRange(undefined);
+    aliveZoom.onRange(undefined);
     await refetchAvailability();
     setPodTimelineRefreshToken((token) => token + 1);
-    await Promise.all([refetchSnapshots(), refetchMetricSamples(), refetchActorAliveTimeline()]);
+    await Promise.all([
+      refetchSnapshots(),
+      ["jobs", "metrics", "overview", "tasks"].includes(selectedSection) ? refetchMetricSamples() : undefined,
+      refetchActorAliveTimeline(),
+    ]);
   };
 
   return (
@@ -2268,7 +2048,11 @@ export const RayDashboard = () => {
                 fontWeight={isActive ? "700" : "600"}
                 h="38px"
                 key={section}
-                onClick={() => setSelectedSection(section)}
+                onClick={() => {
+                  metricZoom.onRange(undefined);
+                  aliveZoom.onRange(undefined);
+                  setSelectedSection(section);
+                }}
                 px={3.5}
                 variant="ghost"
               >
@@ -2336,6 +2120,9 @@ export const RayDashboard = () => {
             </>
           ) : undefined}
 
+          {metricReadFailed || aliveReadFailed ? (
+            <Text role="alert">部分指标加载失败，请刷新重试。</Text>
+          ) : undefined}
           {activeSection === "overview" ? (
             <Flex color="#2f343b" direction="column" gap={6}>
               <OverviewPodMetricTimeline
@@ -2354,6 +2141,7 @@ export const RayDashboard = () => {
                     <NodeCountOverviewChart
                       activeSamples={activeWorkerNodeSamples}
                       pendingSamples={pendingWorkerNodeSamples}
+                      zoom={metricZoom}
                     />
                     <OverviewLegend
                       rows={[
@@ -2515,7 +2303,7 @@ export const RayDashboard = () => {
                 <SectionFrame meta="published snapshots" title="Availability">
                   <StateBreakdown
                     states={{
-                      metrics: samples.length,
+                      displayed_metrics: metricSamples?.samples.length ?? 0,
                       sections: availableSections.length,
                       snapshots: latestSnapshots.length,
                     }}
@@ -2575,8 +2363,9 @@ export const RayDashboard = () => {
           {activeSection === "actors" ? (
             <Flex direction="column" gap={3}>
               <ActorAliveTimeline
-                actorAliveTimeline={actorAliveTimeline}
+                actorAliveTimeline={aliveView}
                 isFetching={isFetchingActorAliveTimeline}
+                zoom={aliveZoom}
               />
               <ActorStateTimeline
                 dagId={dagId}
@@ -2807,10 +2596,14 @@ export const RayDashboard = () => {
                     value={formatMetricSample(throughputSample ?? taskMetricSample)}
                   />
                 </SimpleGrid>
-                {samples.length === 0 ? (
+                <RestoreTimeline zoom={metricZoom} />
+                {metricView?.series_limited === true ? (
+                  <Text>仅展示部分序列，汇总指标覆盖完整范围。</Text>
+                ) : undefined}
+                {(metricView?.samples.length ?? 0) === 0 ? (
                   <Text color={RAY_COLORS.muted}>暂无 Metrics samples。</Text>
                 ) : (
-                  <MetricChart samples={samples} />
+                  <MetricChart samples={metricView?.samples ?? []} zoom={metricZoom} />
                 )}
               </SectionFrame>
 
@@ -2819,7 +2612,7 @@ export const RayDashboard = () => {
                   <KeyValueList
                     rows={[
                       ["Metric names", formatValue(metricNames.length)],
-                      ["Samples", formatValue(samples.length)],
+                      ["Displayed samples", formatValue(metricView?.samples.length ?? 0)],
                       ["CPU", formatMetricSample(cpuSample)],
                       ["Object store", formatMetricSample(objectStoreSample)],
                     ]}

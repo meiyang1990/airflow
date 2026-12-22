@@ -5172,6 +5172,11 @@ export const $QueuedEventResponse = {
 
 export const $RayDashboardActorAliveTimelinePoint = {
     properties: {
+        break_before: {
+            type: 'boolean',
+            title: 'Break Before',
+            default: false
+        },
         sampled_at: {
             type: 'string',
             format: 'date-time',
@@ -5755,6 +5760,112 @@ export const $RayDashboardSnapshotResponse = {
     required: ['id', 'dashboard_id', 'section', 'source_status', 'source_error', 'payload', 'collected_at', 'created_at'],
     title: 'RayDashboardSnapshotResponse',
     description: 'Ray Dashboard section snapshot response.'
+} as const;
+
+export const $RayMetricPoint = {
+    properties: {
+        break_before: {
+            type: 'boolean',
+            title: 'Break Before',
+            default: false
+        },
+        metric_name: {
+            type: 'string',
+            title: 'Metric Name'
+        },
+        metric_unit: {
+            anyOf: [
+                {
+                    type: 'string'
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Metric Unit'
+        },
+        pod_ip: {
+            anyOf: [
+                {
+                    type: 'string'
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Pod Ip'
+        },
+        name: {
+            anyOf: [
+                {
+                    type: 'string'
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Name'
+        },
+        sampled_at: {
+            type: 'string',
+            format: 'date-time',
+            title: 'Sampled At'
+        },
+        value: {
+            type: 'number',
+            title: 'Value'
+        }
+    },
+    type: 'object',
+    required: ['metric_name', 'metric_unit', 'pod_ip', 'name', 'sampled_at', 'value'],
+    title: 'RayMetricPoint',
+    description: 'A plotted sample, with no ORM metadata or label payload.'
+} as const;
+
+export const $RayMetricTimeline = {
+    properties: {
+        samples: {
+            items: {
+                '$ref': '#/components/schemas/RayMetricPoint'
+            },
+            type: 'array',
+            title: 'Samples'
+        },
+        pod_ips: {
+            items: {
+                type: 'string'
+            },
+            type: 'array',
+            title: 'Pod Ips'
+        },
+        sampled: {
+            type: 'boolean',
+            title: 'Sampled'
+        },
+        series_limited: {
+            type: 'boolean',
+            title: 'Series Limited',
+            default: false
+        },
+        summary: {
+            anyOf: [
+                {
+                    items: {
+                        '$ref': '#/components/schemas/RayMetricPoint'
+                    },
+                    type: 'array'
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Summary'
+        }
+    },
+    type: 'object',
+    required: ['samples', 'pod_ips', 'sampled'],
+    title: 'RayMetricTimeline',
+    description: 'Samples spanning the requested interval and the available Pod choices.'
 } as const;
 
 export const $ReactAppResponse = {

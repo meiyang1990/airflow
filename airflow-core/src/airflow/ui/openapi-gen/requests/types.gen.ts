@@ -1339,6 +1339,7 @@ export type QueuedEventResponse = {
  * Actor alive count for one time bucket.
  */
 export type RayDashboardActorAliveTimelinePoint = {
+    break_before?: boolean;
     sampled_at: string;
     value: number;
 };
@@ -1464,6 +1465,30 @@ export type RayDashboardSnapshotResponse = {
     payload: JsonValue | null;
     collected_at: string;
     created_at: string;
+};
+
+/**
+ * A plotted sample, with no ORM metadata or label payload.
+ */
+export type RayMetricPoint = {
+    break_before?: boolean;
+    metric_name: string;
+    metric_unit: string | null;
+    pod_ip: string | null;
+    name: string | null;
+    sampled_at: string;
+    value: number;
+};
+
+/**
+ * Samples spanning the requested interval and the available Pod choices.
+ */
+export type RayMetricTimeline = {
+    samples: Array<RayMetricPoint>;
+    pod_ips: Array<(string)>;
+    sampled: boolean;
+    series_limited?: boolean;
+    summary?: Array<RayMetricPoint> | null;
 };
 
 /**
@@ -3416,12 +3441,33 @@ export type GetRayDashboardActorAliveTimelineData = {
     endDate?: string | null;
     limit?: number;
     mapIndex: number;
+    maxPoints?: number | null;
     startDate?: string | null;
     taskId: string;
     tryNumber: number;
 };
 
 export type GetRayDashboardActorAliveTimelineResponse = RayDashboardActorAliveTimelineResponse;
+
+export type GetRayDashboardMetricTimelineData = {
+    actorName?: string | null;
+    dagId: string;
+    dagRunId: string;
+    endDate?: string | null;
+    includeSummary?: boolean;
+    mapIndex: number;
+    maxPoints?: number;
+    metricName?: string | null;
+    nodesOnly?: boolean;
+    nodeType?: string | null;
+    podIp?: string | null;
+    startDate?: string | null;
+    state?: string | null;
+    taskId: string;
+    tryNumber: number;
+};
+
+export type GetRayDashboardMetricTimelineResponse = RayMetricTimeline;
 
 export type GetRayDashboardMetricSamplesData = {
     actorName?: string | null;
@@ -6198,6 +6244,33 @@ export type $OpenApiTs = {
                  * Successful Response
                  */
                 200: RayDashboardActorAliveTimelineResponse;
+                /**
+                 * Unauthorized
+                 */
+                401: HTTPExceptionResponse;
+                /**
+                 * Forbidden
+                 */
+                403: HTTPExceptionResponse;
+                /**
+                 * Not Found
+                 */
+                404: HTTPExceptionResponse;
+                /**
+                 * Validation Error
+                 */
+                422: HTTPValidationError;
+            };
+        };
+    };
+    '/api/v2/dags/{dag_id}/dagRuns/{dag_run_id}/taskInstances/{task_id}/{map_index}/rayDashboard/metrics/timeline': {
+        get: {
+            req: GetRayDashboardMetricTimelineData;
+            res: {
+                /**
+                 * Successful Response
+                 */
+                200: RayMetricTimeline;
                 /**
                  * Unauthorized
                  */

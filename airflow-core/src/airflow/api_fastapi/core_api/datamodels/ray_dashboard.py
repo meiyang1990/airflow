@@ -130,6 +130,8 @@ class RayDashboardActorRankingsResponse(BaseModel):
 class RayDashboardActorAliveTimelinePoint(BaseModel):
     """Actor alive count for one time bucket."""
 
+    break_before: bool = False
+
     sampled_at: datetime
     value: float
 
@@ -139,3 +141,26 @@ class RayDashboardActorAliveTimelineResponse(BaseModel):
 
     bucket_seconds: int
     points: list[RayDashboardActorAliveTimelinePoint] = Field(default_factory=list)
+
+
+class RayMetricPoint(BaseModel):
+    """A plotted sample, with no ORM metadata or label payload."""
+
+    break_before: bool = False
+
+    metric_name: str
+    metric_unit: str | None
+    pod_ip: str | None
+    name: str | None
+    sampled_at: datetime
+    value: float
+
+
+class RayMetricTimeline(BaseModel):
+    """Samples spanning the requested interval and the available Pod choices."""
+
+    samples: list[RayMetricPoint]
+    pod_ips: list[str]
+    sampled: bool
+    series_limited: bool = False
+    summary: list[RayMetricPoint] | None = None

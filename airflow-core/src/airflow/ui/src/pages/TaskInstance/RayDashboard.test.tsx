@@ -26,6 +26,7 @@ import * as queries from "openapi/queries";
 import { Wrapper } from "src/utils/Wrapper";
 
 import { RayDashboard } from "./RayDashboard";
+import type * as TimelineModule from "./RayTimeline";
 
 /* eslint-disable max-lines */
 
@@ -85,6 +86,30 @@ let currentProgressPayload: Record<string, unknown> | undefined;
 let currentDashboardStatus = "running";
 let snapshotPageSize = 100;
 
+let limited = false;
+
+vi.mock("./RayTimeline", async () => {
+  const actual = await vi.importActual<typeof TimelineModule>("./RayTimeline");
+
+  return {
+    ...actual,
+    RayTimeline: ({ nodes, zoom, ...props }: React.ComponentProps<typeof actual.RayTimeline>) => (
+      <>
+        {nodes ? (
+          <button
+            onClick={() =>
+              zoom?.onRange({ end_date: "2026-09-18T09:00:15Z", start_date: "2026-09-18T09:00:11Z" })
+            }
+            type="button"
+          >
+            Zoom nodes
+          </button>
+        ) : undefined}
+        <actual.RayTimeline {...props} nodes={nodes} zoom={zoom} />
+      </>
+    ),
+  };
+});
 vi.mock("axios");
 vi.mock("openapi/queries");
 vi.mock("react-chartjs-2", () => ({
@@ -103,6 +128,7 @@ vi.mock("react-router-dom", async () => {
 describe("RayDashboard", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    limited = false;
     snapshotPageSize = 100;
     currentActorRecords = defaultActorRecords;
     currentDashboardStatus = "running";
@@ -269,6 +295,29 @@ describe("RayDashboard", () => {
         });
       }
 
+      if (config?.params?.nodes_only === 1 && config.params.start_date !== undefined) {
+        return Promise.resolve({ data: { pod_ips: [], sampled: false, samples: [] } });
+      }
+      if (limited && config?.params?.include_summary === 1) {
+        const cpu = {
+          metric_name: "ray_node_cpu_utilization",
+          metric_unit: "%",
+          sampled_at: "2026-09-18T09:00:00Z",
+        };
+
+        return Promise.resolve({
+          data: {
+            pod_ips: [],
+            sampled: false,
+            samples: [
+              { ...cpu, pod_ip: "worker-1", value: 5 },
+              { ...cpu, pod_ip: "worker-2", value: 95 },
+            ],
+            series_limited: true,
+            summary: [{ ...cpu, value: 99 }],
+          },
+        });
+      }
       if (url.endsWith("/rayDashboard/actorAliveTimeline")) {
         return Promise.resolve({
           data: {
@@ -288,12 +337,14 @@ describe("RayDashboard", () => {
       }
 
       if (
-        url.endsWith("/rayDashboard/metrics") &&
+        url.endsWith("/rayDashboard/metrics/timeline") &&
         config?.params?.metric_name === "ray_actors" &&
         config.params.actor_name === "AlgoOperatorActor"
       ) {
         return Promise.resolve({
           data: {
+            pod_ips: ["10.0.0.1", "10.0.0.2"],
+            sampled: false,
             samples: [
               {
                 actor_name: "AlgoOperatorActor",
@@ -333,6 +384,8 @@ describe("RayDashboard", () => {
 
       return Promise.resolve({
         data: {
+          pod_ips: ["10.0.0.1"],
+          sampled: false,
           samples: [
             {
               id: "cpu-sample-id",
@@ -747,6 +800,21 @@ describe("RayDashboard", () => {
     await waitFor(() =>
       expect(getSelectOptionValues(getTimelineSelects().podIpSelect)).toEqual(["all", "10.0.0.1"]),
     );
+    fireEvent.change(getTimelineSelects().podIpSelect, { target: { value: "10.0.0.1" } });
+    await waitFor(() =>
+      expect(axios.get).toHaveBeenCalledWith(
+        expect.stringContaining("/metrics/timeline"),
+        expect.objectContaining({
+          params: {
+            max_points: 1000,
+            metric_name: "ray_node_cpu_utilization",
+            node_type: "worker",
+            pod_ip: "10.0.0.1",
+            try_number: 1,
+          },
+        }),
+      ),
+    );
     fireEvent.change(getTimelineSelects().metricSelect, {
       target: { value: "memory" },
     });
@@ -758,7 +826,7 @@ describe("RayDashboard", () => {
       target: { value: "disk" },
     });
     expect(await screen.findByText("GB")).toBeInTheDocument();
-    await waitFor(() => expect(hasChartText('"data":[1.15]')).toBe(true));
+    await waitFor(() => expect(hasChartText('"y":1.15')).toBe(true));
     expect(screen.queryByText("View all nodes")).not.toBeInTheDocument();
     expect(screen.queryByText("17:55")).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getAllByText("4 nodes").length).toBeGreaterThan(0));
@@ -785,6 +853,24 @@ describe("RayDashboard", () => {
     expect(screen.getAllByText("ray_node_mem_used").length).toBeGreaterThan(0);
   });
 
+  it("recovers Node Count from an empty selection", async () => {
+    render(<RayDashboard />, { wrapper: Wrapper });
+    fireEvent.click(await screen.findByRole("button", { name: "Zoom nodes" }));
+    expect(await screen.findByText("No node metrics yet.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "恢复全部时间" }));
+    expect(await screen.findByRole("button", { name: "Zoom nodes" })).toBeInTheDocument();
+  });
+
+  it("keeps simultaneous Pod curves and full-range cards independent", async () => {
+    limited = true;
+    render(<RayDashboard />, { wrapper: Wrapper });
+    fireEvent.click(await screen.findByRole("button", { name: /Metrics/u }));
+    expect(await screen.findByText(/仅展示部分序列/u)).toBeInTheDocument();
+    expect(hasChartText("ray_node_cpu_utilization · worker-1")).toBe(true);
+    expect(hasChartText("ray_node_cpu_utilization · worker-2")).toBe(true);
+    expect(screen.getAllByText("99 %").length).toBeGreaterThan(0);
+  });
+
   it("renders alive actor timeline and queries aggregated actor buckets", async () => {
     render(
       <Wrapper>
@@ -803,7 +889,16 @@ describe("RayDashboard", () => {
     expect(screen.getByText("actors")).toBeInTheDocument();
     expect(screen.getAllByText("time").length).toBeGreaterThan(0);
     expect(screen.getAllByTestId("mock-chart").length).toBeGreaterThan(0);
-    await waitFor(() => expect(hasChartText('"data":[25,3]')).toBe(true));
+    await waitFor(() =>
+      expect(
+        hasChartText(
+          JSON.stringify([
+            { x: Date.parse("2026-09-18T09:00:00Z") * 1000, y: 25 },
+            { x: Date.parse("2026-09-18T09:00:10Z") * 1000, y: 3 },
+          ]),
+        ),
+      ).toBe(true),
+    );
 
     expect(await screen.findByText("Actors by state over time")).toBeInTheDocument();
     const actorStateSelect = await screen.findByRole<HTMLSelectElement>("combobox", {
@@ -820,9 +915,22 @@ describe("RayDashboard", () => {
     ]);
     expect(screen.getByText("value")).toBeInTheDocument();
     await waitFor(() => expect(hasChartText('"label":"10.0.0.1"')).toBe(true));
-    await waitFor(() => expect(hasChartText('"data":[3,7]')).toBe(true));
+    await waitFor(() =>
+      expect(
+        hasChartText(
+          JSON.stringify([
+            { x: Date.parse("2026-09-18T09:00:00Z") * 1000, y: 3 },
+            { x: Date.parse("2026-09-18T09:00:10Z") * 1000, y: 7 },
+          ]),
+        ),
+      ).toBe(true),
+    );
     await waitFor(() => expect(hasChartText('"label":"10.0.0.2"')).toBe(true));
-    await waitFor(() => expect(hasChartText('"data":[5,null]')).toBe(true));
+    await waitFor(() =>
+      expect(hasChartText(JSON.stringify([{ x: Date.parse("2026-09-18T09:00:00Z") * 1000, y: 5 }]))).toBe(
+        true,
+      ),
+    );
     await waitFor(() => expect(hasActorAliveTimelineRequest()).toBe(true));
     await waitFor(() => expect(hasActorMetricRequest("ALIVE_RUNNING_TASKS")).toBe(true));
 
