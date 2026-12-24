@@ -78,6 +78,43 @@ def test_read_audit_log_lines_scopes_events_to_task_attempt(session, map_index):
 
 
 @pytest.mark.db_test
+@pytest.mark.parametrize("map_index", [-1, 3])
+def test_audit_includes_dag_run_state_change_during_attempt(session, map_index):
+    run = {"dag_id": "run_audit", "run_id": "run"}
+    task = {"task_id": "task", "map_index": map_index, "try_number": 2}
+    extra = json.dumps({"state": "failed", "method": "PATCH"})
+    for minute, overrides in [
+        (0, {}),
+        (2, {"dag_id": "other"}),
+        (2, {"run_id": "other"}),
+        (3, {}),
+        (5, {}),
+    ]:
+        entry = Log(event="patch_dag_run", owner="operator", extra=extra, **(run | overrides))
+        entry.dttm = timezone.datetime(2026, 12, 2, 5, minute)
+        session.add(entry)
+    running = Log(event="running", **run, **task)
+    running.dttm = timezone.datetime(2026, 12, 2, 5, 1)
+    session.add(running)
+    session.flush()
+
+    lines = _read_audit_log_lines(
+        **run,
+        **task,
+        start_date=running.dttm,
+        end_date=timezone.datetime(2026, 12, 2, 5, 4),
+        session=session,
+    )
+    task_event, run_event = map(json.loads, lines)
+    assert task_event["scope"] == "task_instance"
+    assert run_event["scope"] == "dag_run"
+    assert run_event["event"] == "patch_dag_run"
+    assert run_event["owner"] == "operator"
+    assert run_event["extra"] == extra
+    assert run_event["dttm"] == timezone.datetime(2026, 12, 2, 5, 3).isoformat()
+
+
+@pytest.mark.db_test
 @pytest.mark.parametrize("map_index", [-1, 0, 3])
 def test_read_audit_logs_includes_manual_state_change_from_extra(session, map_index):
     identity = {"dag_id": "manual_kill", "run_id": "run", "task_id": "task"}
@@ -87,7 +124,7 @@ def test_read_audit_logs_includes_manual_state_change_from_extra(session, map_in
         ({"map_index": str(map_index + 1), "new_state": "failed"}, 2),
         ({"map_index": str(map_index), "new_state": "failed"}, 0),
         ({"map_index": str(map_index), "new_state": "failed"}, 5),
-        ({"new_state": "failed"}, 2),
+        ({"map_index": None, "new_state": "failed"}, 2),
         ([], 2),
     ]:
         entry = Log(event="patch_task_instance", owner="storm", extra=json.dumps(extra), **identity)
@@ -109,6 +146,57 @@ def test_read_audit_logs_includes_manual_state_change_from_extra(session, map_in
 
     assert len(entries) == 2
     assert all(entry["event"] == "patch_task_instance" and entry["owner"] == "storm" for entry in entries)
+
+
+@pytest.mark.db_test
+@pytest.mark.parametrize("map_index", [-1, 0, 3])
+def test_patch_without_index_targets_all_instances_of_same_task_in_window(session, map_index):
+    identity = {"dag_id": "task_wide_patch", "run_id": "run", "task_id": "task"}
+    for minute, event, task_id, extra in [
+        (0, "patch_task_instance", "task", '{"new_state":"failed"}'),
+        (1, "patch_task_instance", "other", '{"new_state":"failed"}'),
+        (1, "unrelated", "task", "{}"),
+        (1, "patch_task_instance", "task", "invalid"),
+        (1, "patch_task_instance", "task", '{"new_state":"failed"}'),
+        (3, "patch_task_instance", "task", '{"new_state":"failed"}'),
+    ]:
+        entry = Log(event=event, extra=extra, **(identity | {"task_id": task_id}))
+        entry.dttm = timezone.datetime(2026, 12, 2, 5, minute)
+        session.add(entry)
+    session.flush()
+
+    (line,) = _read_audit_log_lines(
+        **identity,
+        map_index=map_index,
+        try_number=2,
+        start_date=timezone.datetime(2026, 12, 2, 5, 1),
+        end_date=timezone.datetime(2026, 12, 2, 5, 2),
+        session=session,
+    )
+    entry_data = json.loads(line)
+    assert entry_data["scope"] == "task_instance"
+    assert entry_data["event"] == "patch_task_instance"
+    assert json.loads(entry_data["extra"]) == {"new_state": "failed"}
+
+
+@pytest.mark.db_test
+@pytest.mark.parametrize("newest_scope", ["dag_run", "task_instance"])
+def test_run_and_task_audit_limits_are_independent(session, monkeypatch, newest_scope):
+    monkeypatch.setattr(diagnosis_service, "MAX_AUDIT_LOG_ENTRIES", 2)
+    monkeypatch.setattr(diagnosis_service, "MAX_DAG_RUN_AUDIT_LOG_ENTRIES", 1)
+    run = {"dag_id": "independent_limits", "run_id": "run"}
+    task = {"task_id": "task", "map_index": -1, "try_number": 1}
+    for scope, fields in [("dag_run", {}), ("task_instance", task)]:
+        for second in range(3):
+            entry = Log(event=f"{scope}-{second}", **run, **fields)
+            entry.dttm = timezone.datetime(2026, 12, 2, 5, int(scope == newest_scope), second)
+            session.add(entry)
+    session.flush()
+
+    lines = _read_audit_log_lines(**run, **task, session=session)
+    entries = [json.loads(line) for line in lines]
+    assert sorted(e["event"] for e in entries) == ["dag_run-2", "task_instance-1", "task_instance-2"]
+    assert entries == sorted(entries, key=lambda e: e["dttm"])
 
 
 @pytest.mark.db_test
@@ -206,6 +294,14 @@ def test_diagnose_task_instance_sends_audit_logs_to_model(mocker, audit_lines, f
     prompt = proxy.call_args.kwargs["messages"][1]["content"]
     assert "task failed" in prompt
     assert "任务审计日志" in prompt
+    assert "scope=dag_run" in prompt
+    system_prompt = proxy.call_args.kwargs["messages"][0]["content"]
+    assert "patch_dag_run" in system_prompt
+    assert "patch_task_instance" in system_prompt
+    assert "仅证明收到请求，不证明修改成功" in system_prompt
+    assert "update_mask" in system_prompt
+    assert "仅有 PATCH 请求和 Task killed" in system_prompt
+    assert "明确标注为推测" in system_prompt
     assert "Airflow 元数据库 log 表" in prompt
     if audit_lines:
         assert audit_lines[0] in prompt
