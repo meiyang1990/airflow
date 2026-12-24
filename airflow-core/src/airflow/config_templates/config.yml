@@ -1567,11 +1567,81 @@ ai_diagnosis:
       default: "300"
     ray_resource_analysis_max_samples:
       description: |
-        Maximum number of persisted Ray worker CPU and memory samples included in one AI resource analysis.
+        Worker observation rows fetched per database batch (1 to 4096). All batches contribute to the report.
       version_added: ~
       type: integer
       example: ~
       default: "500"
+    ray_resource_input_tokens:
+      description: |
+        Maximum estimated input tokens for Ray resource analysis, including prompts and chat framing.
+      version_added: ~
+      type: integer
+      example: ~
+      default: "100000"
+    ray_resource_context_tokens:
+      description: |
+        Context capacity configured for the Ray analysis model, including the output reserve.
+      version_added: ~
+      type: integer
+      example: ~
+      default: "104096"
+    ray_resource_output_reserve:
+      description: |
+        Tokens reserved for generation when calculating the Ray analysis input allowance.
+      version_added: ~
+      type: integer
+      example: ~
+      default: "4096"
+    ray_resource_gap_seconds:
+      description: |
+        Maximum interval between continuous worker observations, in seconds.
+      version_added: ~
+      type: integer
+      example: ~
+      default: "120"
+    ray_resource_high_cpu:
+      description: |
+        CPU utilization percentage above which a worker is considered busy.
+      version_added: ~
+      type: integer
+      example: ~
+      default: "90"
+    ray_resource_high_seconds:
+      description: |
+        Minimum sustained high CPU duration in seconds.
+      version_added: ~
+      type: integer
+      example: ~
+      default: "600"
+    ray_resource_idle_cpu:
+      description: |
+        CPU utilization percentage below which a worker is considered idle.
+      version_added: ~
+      type: integer
+      example: ~
+      default: "10"
+    ray_resource_idle_seconds:
+      description: |
+        Minimum sustained low CPU duration in seconds.
+      version_added: ~
+      type: integer
+      example: ~
+      default: "1800"
+    ray_resource_memory_pressure:
+      description: |
+        Memory utilization percentage above which to flag pressure.
+      version_added: ~
+      type: integer
+      example: ~
+      default: "90"
+    ray_resource_imbalance:
+      description: |
+        Minimum spread in window mean CPU utilization between workers, in percentage points.
+      version_added: ~
+      type: integer
+      example: ~
+      default: "40"
 api:
   description: ~
   options:

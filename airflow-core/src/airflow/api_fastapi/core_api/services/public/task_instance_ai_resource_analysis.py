@@ -19,24 +19,35 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections import defaultdict
-from collections.abc import Sequence
-from datetime import datetime
+from collections import OrderedDict
+from threading import Lock
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
 
+from airflow.api_fastapi.core_api.services.public.ray_resource_query import (
+    aggregate,
+    source_range,
+    thresholds,
+)
+from airflow.api_fastapi.core_api.services.public.ray_resource_report import (
+    SCHEMA_VERSION,
+    ResourceBudgetError,
+    encoded,
+    input_budget,
+    report,
+    request_cost,
+)
 from airflow.api_fastapi.core_api.services.public.task_instance_ai_diagnosis import (
     AIDiagnosisDisabledError,
     _call_llm_proxy,
     _load_json_object,
     is_ai_diagnosis_enabled,
 )
-from airflow.configuration import conf
 from airflow.models import DagRun
-from airflow.models.ray_dashboard import RayDashboardMetricSample, get_ray_dashboard_task_instance
+from airflow.models.ray_dashboard import get_ray_dashboard_task_instance
 from airflow.models.task_instance_ai_resource_analysis import (
     TaskInstanceAIResourceAnalysis,
     get_task_instance_ai_resource_analysis,
@@ -45,23 +56,6 @@ from airflow.models.taskinstance import TaskInstance
 from airflow.models.taskinstancehistory import TaskInstanceHistory
 from airflow.utils.state import TaskInstanceState
 
-RAY_RESOURCE_ANALYSIS_SCHEMA_VERSION = "2"
-RAY_RESOURCE_ANALYSIS_MAX_SAMPLES = 500
-RAY_RESOURCE_ANALYSIS_METRICS = frozenset(
-    {
-        "ray_node_cpu_count",
-        "ray_node_cpu_utilization",
-        "ray_node_mem_available",
-        "ray_node_mem_total",
-        "ray_node_mem_used",
-    }
-)
-# These metrics and normalized columns are the complete resource-analysis input
-# contract.  In particular, this code does not look at arbitrary metric labels.
-RAY_RESOURCE_ANALYSIS_CPU_METRICS = frozenset({"ray_node_cpu_count", "ray_node_cpu_utilization"})
-RAY_RESOURCE_ANALYSIS_MEMORY_METRICS = frozenset(
-    {"ray_node_mem_available", "ray_node_mem_total", "ray_node_mem_used"}
-)
 RAY_RESOURCE_ANALYSIS_SYSTEM_PROMPT = (
     "你是 Ray 集群资源分析助手。只能根据提供的规范化 Ray 指标和证据 ID 作出结论，"
     "不得推断缺失数据或杜撰资源值。请严格返回 JSON："
@@ -107,188 +101,95 @@ def analyze_task_instance_resources(
     """Return a cached or newly generated Ray resource analysis for a terminal task attempt."""
     if not is_ai_diagnosis_enabled():
         raise AIDiagnosisDisabledError("AI diagnosis is disabled")
-    ti = _get_task_instance_attempt(
-        dag_id=dag_id,
-        run_id=run_id,
-        task_id=task_id,
-        map_index=map_index,
-        try_number=try_number,
-        session=session,
+    attempt: dict[str, Any] = dict(
+        dag_id=dag_id, run_id=run_id, task_id=task_id, map_index=map_index, try_number=try_number
     )
+    ti = _get_task_instance_attempt(**attempt, session=session)
     if ti is None:
         raise AIResourceAnalysisTaskNotFoundError("Task instance attempt not found")
     if ti.state not in {TaskInstanceState.FAILED, TaskInstanceState.SUCCESS}:
         raise AIResourceAnalysisInvalidTaskStateError(
             "AI Ray resource analysis is only available for successful or failed task instances"
         )
-
-    dashboard = get_ray_dashboard_task_instance(
-        dag_id=dag_id,
-        run_id=run_id,
-        task_id=task_id,
-        map_index=map_index,
-        try_number=try_number,
-        session=session,
-    )
+    dashboard = get_ray_dashboard_task_instance(**attempt, session=session)
     if dashboard is None:
         raise AIResourceAnalysisUnavailableError("Ray Dashboard data is not available for this task instance")
-
     payload = build_ray_resource_analysis_payload(dashboard_id=dashboard.id, session=session)
-    payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    payload_sha256 = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
-    cached = get_task_instance_ai_resource_analysis(
-        dag_id=dag_id,
-        run_id=run_id,
-        task_id=task_id,
-        map_index=map_index,
-        try_number=try_number,
-        analysis_schema_version=RAY_RESOURCE_ANALYSIS_SCHEMA_VERSION,
-        ray_payload_sha256=payload_sha256,
-        session=session,
+    return _analyze_payload(payload, attempt, str(ti.state), session=session)
+
+
+def _analyze_payload(payload: dict[str, Any], attempt: dict[str, Any], state: str, *, session):
+    key = dict(
+        **attempt,
+        analysis_schema_version=SCHEMA_VERSION,
+        ray_payload_sha256=hashlib.sha256(encoded(payload).encode()).hexdigest(),
     )
+    cached = get_task_instance_ai_resource_analysis(**key, session=session)
     if cached is not None:
         return cached, True
-
-    response = _call_llm_proxy(
-        messages=[
-            {"role": "system", "content": RAY_RESOURCE_ANALYSIS_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": _build_resource_analysis_prompt(payload),
-            },
-        ]
-    )
+    messages = _messages(payload)
+    if request_cost(messages) > input_budget():
+        raise AIResourceAnalysisResponseError("Ray resource analysis exceeds the model input budget")
+    response = _call_llm_proxy(messages=messages)
     summary, items = _parse_resource_analysis_content(
         response.get("content"), valid_evidence_ids={item["id"] for item in payload["evidence"]}
     )
     analysis = TaskInstanceAIResourceAnalysis(
-        dag_id=dag_id,
-        run_id=run_id,
-        task_id=task_id,
-        map_index=map_index,
-        try_number=try_number,
-        state=str(ti.state),
-        analysis_schema_version=RAY_RESOURCE_ANALYSIS_SCHEMA_VERSION,
-        ray_payload_sha256=payload_sha256,
+        **key,
+        state=state,
         llm_request_id=response.get("request_id"),
         provider=response.get("provider"),
         model=response.get("model"),
         summary=summary,
         analysis_items=items,
     )
+    return _persist_analysis(analysis, key, session=session)
+
+
+def _persist_analysis(analysis: TaskInstanceAIResourceAnalysis, key: dict[str, Any], *, session):
     session.add(analysis)
     try:
         session.flush()
     except IntegrityError:
         session.rollback()
-        cached = get_task_instance_ai_resource_analysis(
-            dag_id=dag_id,
-            run_id=run_id,
-            task_id=task_id,
-            map_index=map_index,
-            try_number=try_number,
-            analysis_schema_version=RAY_RESOURCE_ANALYSIS_SCHEMA_VERSION,
-            ray_payload_sha256=payload_sha256,
-            session=session,
-        )
+        cached = get_task_instance_ai_resource_analysis(**key, session=session)
         if cached is not None:
             return cached, True
         raise
     return analysis, False
 
 
+def _messages(payload: dict[str, Any]) -> list[dict[str, str]]:
+    return [
+        {"role": "system", "content": RAY_RESOURCE_ANALYSIS_SYSTEM_PROMPT},
+        {"role": "user", "content": _build_resource_analysis_prompt(payload)},
+    ]
+
+
+# Cache only bounded serialized summaries. The ingest path appends immutable samples.
+_reports: OrderedDict[tuple, str] = OrderedDict()
+_report_lock = Lock()
+
+
 def build_ray_resource_analysis_payload(*, dashboard_id, session) -> dict[str, Any]:
-    """Build a bounded payload from exact, persisted Ray node resource metrics."""
-    max_samples = max(
-        1,
-        conf.getint(
-            "ai_diagnosis", "ray_resource_analysis_max_samples", fallback=RAY_RESOURCE_ANALYSIS_MAX_SAMPLES
-        ),
-    )
-    matching_sample_count = session.scalar(
-        select(func.count())
-        .select_from(RayDashboardMetricSample)
-        .where(
-            RayDashboardMetricSample.dashboard_id == dashboard_id,
-            RayDashboardMetricSample.name == "worker",
-            RayDashboardMetricSample.metric_name.in_(RAY_RESOURCE_ANALYSIS_METRICS),
-        )
-    )
-    samples = session.scalars(
-        select(RayDashboardMetricSample)
-        .where(
-            RayDashboardMetricSample.dashboard_id == dashboard_id,
-            RayDashboardMetricSample.name == "worker",
-            RayDashboardMetricSample.metric_name.in_(RAY_RESOURCE_ANALYSIS_METRICS),
-        )
-        .order_by(RayDashboardMetricSample.sampled_at.desc(), RayDashboardMetricSample.id.desc())
-        .limit(max_samples + 1)
-    ).all()
-    omitted_record_count = max(0, (matching_sample_count or 0) - max_samples)
-    samples = list(reversed(samples[:max_samples]))
-    evidence: list[dict[str, Any]] = []
-    worker_metric_count: dict[str, int] = defaultdict(int)
-    timestamps: list[datetime] = []
-
-    unavailable_record_count = 0
-    for sample in samples:
-        worker = _worker_identity(sample)
-        if worker is None or not sample.metric_unit:
-            unavailable_record_count += 1
-            continue
-        timestamps.append(sample.sampled_at)
-        worker_metric_count[worker] += 1
-        evidence.append(
-            {
-                "id": f"e-{len(evidence) + 1}",
-                "worker": worker,
-                "metric_name": sample.metric_name,
-                "metric_unit": sample.metric_unit,
-                "sampled_at": sample.sampled_at.isoformat(),
-                "value": sample.value,
-            }
-        )
-
-    return {
-        "schema_version": RAY_RESOURCE_ANALYSIS_SCHEMA_VERSION,
-        "evidence": evidence,
-        "missing_dimensions": _missing_dimensions(worker_metric_count, evidence),
-        "omitted_record_count": omitted_record_count,
-        "unavailable_record_count": unavailable_record_count,
-        "retained_time_range": {
-            "start": min(timestamps).isoformat() if timestamps else None,
-            "end": max(timestamps).isoformat() if timestamps else None,
-        },
-    }
-
-
-def _worker_identity(sample: RayDashboardMetricSample) -> str | None:
-    """Use only persisted, normalized worker identity columns; never inspect arbitrary labels."""
-    if sample.name != "worker":
-        return None
-    for value in (sample.pod_name, sample.pod_id, sample.pod_ip):
-        if value:
-            return value
-    return None
-
-
-def _missing_dimensions(
-    worker_metric_count: dict[str, int], evidence: Sequence[dict[str, Any]]
-) -> list[dict[str, str]]:
-    names_by_worker: dict[str, set[str]] = defaultdict(set)
-    for item in evidence:
-        names_by_worker[item["worker"]].add(item["metric_name"])
-    required = {
-        "cpu": {"ray_node_cpu_count", "ray_node_cpu_utilization"},
-        "memory": {"ray_node_mem_total", "ray_node_mem_used"},
-    }
-    missing = []
-    for worker in worker_metric_count:
-        for resource, names in required.items():
-            absent = sorted(names - names_by_worker[worker])
-            if absent:
-                missing.append({"worker": worker, "resource": resource, "missing_metrics": ",".join(absent)})
-    return missing
+    """Summarize every worker sample for the attempt, reusing unchanged reports."""
+    source = source_range(dashboard_id=dashboard_id, session=session)
+    limits, budget = thresholds(), input_budget()
+    key = (dashboard_id, tuple(source), limits, budget, SCHEMA_VERSION)
+    with _report_lock:
+        cached = _reports.get(key)
+    if cached is not None:
+        return json.loads(cached)
+    stats = aggregate(dashboard_id=dashboard_id, source=source, limits=limits, session=session)
+    try:
+        payload = report(stats, source[2], budget, _messages)
+    except ResourceBudgetError as error:
+        raise AIResourceAnalysisResponseError(str(error)) from error
+    with _report_lock:
+        _reports[key] = encoded(payload)
+        if len(_reports) > 16:
+            _reports.popitem(last=False)
+    return payload
 
 
 def _get_task_instance_attempt(
@@ -323,7 +224,14 @@ def _get_task_instance_attempt(
 
 def _build_resource_analysis_prompt(payload: dict[str, Any]) -> str:
     prompt = [
-        "请分析下列 Ray worker 的 CPU 和 memory 资源使用情况。",
+        "请分析 Ray worker 全监控时段的 CPU 和 memory 统计，标明监控范围、缺失和局限。",
+        "cpu、memory_pct 为百分比，cores 为核数，used/total/available 为字节；内存比例仅配对同一时刻。",
+        "cluster 汇总单 worker 观测，非集群总量；mean 为样本均值，p95/p99 为近似分位数，峰值为实测。",
+        "cpu_below20_pct 按连续采样间隔加权，排除 gap。窗口从监控起点按 index 和 bins 计，空窗表示缺测。",
+        "负载差异仅比较连续重叠时段内各 worker 的时间加权 CPU 均值。内存增长要求连续四窗且每窗覆盖至少 80%。",
+        "event_count_seconds 为次数和累计秒数，跨 worker 可重叠；趋势和均值差仅为线索，不能证明泄漏。",
+        "worker 明细中 cores/total 数组为最小和最大值，cpu/used/memory_pct 数组依次为样本数、均值、P95、P99、峰值。",
+        "worker 明细和事件为选例，不能据此推断所有 worker。规格分组按各 worker 峰值，注意动态变化。",
         "仅引用 evidence 中的 id；数据不足时 data_quality 必须为 insufficient，且不得给出数值配置建议。",
         "配置建议只可作为建议，不能执行任何配置变更。",
     ]
@@ -332,7 +240,7 @@ def _build_resource_analysis_prompt(payload: dict[str, Any]) -> str:
             "",
             "规范化 Ray 资源载荷:",
             "```json",
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
+            encoded(payload),
             "```",
         ]
     )
@@ -365,7 +273,6 @@ def _parse_resource_analysis_content(
 
 
 def _normalize_resource_item(item: dict[str, Any], *, valid_evidence_ids: set[str] | None) -> dict[str, Any]:
-    evidence_ids = item.get("evidence_ids")
     fields = {}
     for name in (
         "scope",
@@ -386,13 +293,18 @@ def _normalize_resource_item(item: dict[str, Any], *, valid_evidence_ids: set[st
         raise AIResourceAnalysisResponseError("resource must be cpu or memory")
     if fields["data_quality"] not in {"complete", "insufficient"}:
         raise AIResourceAnalysisResponseError("data_quality must be complete or insufficient")
+    evidence_ids = _validate_evidence(item.get("evidence_ids"), fields["data_quality"], valid_evidence_ids)
+    return {**fields, "evidence_ids": evidence_ids}
+
+
+def _validate_evidence(evidence_ids: Any, quality: str, valid_evidence_ids: set[str] | None) -> list[str]:
     if not isinstance(evidence_ids, list) or not all(
         isinstance(value, str) and value.strip() for value in evidence_ids
     ):
         raise AIResourceAnalysisResponseError("evidence_ids must be an array of non-empty strings")
     evidence_ids = [value.strip() for value in evidence_ids]
-    if not evidence_ids and fields["data_quality"] != "insufficient":
+    if not evidence_ids and quality != "insufficient":
         raise AIResourceAnalysisResponseError("evidence_ids must not be empty for complete findings")
     if valid_evidence_ids is not None and not set(evidence_ids).issubset(valid_evidence_ids):
         raise AIResourceAnalysisResponseError("evidence_ids must reference only supplied evidence")
-    return {**fields, "evidence_ids": evidence_ids}
+    return evidence_ids
