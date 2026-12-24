@@ -44,6 +44,8 @@ class Limits:
     idle_seconds: int = 1800
     memory_pressure: int = 90
     imbalance: int = 40
+    max_worker_cpu_millis: int = 0
+    max_worker_memory_mib: int = 0
 
 
 @dataclass
@@ -92,12 +94,15 @@ class Usage:
     """Worker or cluster usage over observed samples and contiguous CPU intervals."""
 
     metrics: dict[str, Metric] = field(default_factory=lambda: defaultdict(Metric))
+    paired_cpu_samples: int = 0
     observed: float = 0
     low: float = 0
 
     def add(self, row: Record, elapsed: float, previous_cpu: float | None) -> None:
         for key in ("cores", "cpu", "total", "used", "available", "memory_pct"):
             self.metrics[key].add(row[key], distribution=key in ("cpu", "used", "memory_pct"))
+        if row["cpu"] is not None and row["cores"] is not None and row["cores"] > 0:
+            self.paired_cpu_samples += 1
         if previous_cpu is not None and row["cpu"] is not None:
             self.observed += elapsed
             if previous_cpu < 20:
@@ -105,6 +110,7 @@ class Usage:
 
     def summary(self) -> Record:
         data: Record = {k: m.summary() for k, m in self.metrics.items() if m.count}
+        data["paired_cpu_samples"] = self.paired_cpu_samples
         if self.observed:
             data.update(
                 cpu_worker_seconds=round(self.observed, 2),

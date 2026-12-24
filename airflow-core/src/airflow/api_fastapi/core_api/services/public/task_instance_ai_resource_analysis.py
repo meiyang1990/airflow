@@ -27,6 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload
 
+from airflow.api_fastapi.core_api.services.public.ray_resource_parameters import read_submission
 from airflow.api_fastapi.core_api.services.public.ray_resource_query import (
     aggregate,
     source_range,
@@ -40,6 +41,7 @@ from airflow.api_fastapi.core_api.services.public.ray_resource_report import (
     report,
     request_cost,
 )
+from airflow.api_fastapi.core_api.services.public.ray_resource_sizing import render_advice
 from airflow.api_fastapi.core_api.services.public.task_instance_ai_diagnosis import (
     AIDiagnosisDisabledError,
     _call_llm_proxy,
@@ -57,20 +59,27 @@ from airflow.models.taskinstancehistory import TaskInstanceHistory
 from airflow.utils.state import TaskInstanceState
 
 RAY_RESOURCE_ANALYSIS_SYSTEM_PROMPT = (
-    "你是 Ray 集群资源分析助手。只能根据提供的规范化 Ray 指标和证据 ID 作出结论，"
-    "不得推断缺失数据或杜撰资源值。请严格返回 JSON："
-    '{"summary":"总结", "items":[{"scope":"worker 标识或 cluster", "resource":"cpu", '
-    '"observation":"观察", "allocation_concern":"分配问题", "evidence_ids":["e-1"], '
-    '"recommendation":"建议的单 worker CPU 或 memory 配置；若证据不足则明确说明", '
-    '"confidence":"低", "data_quality":"insufficient"}]}'
-    "每个 item 只分析一种资源，resource 必须为 cpu 或 memory；"
-    "data_quality 必须为 complete 或 insufficient，不得将多个枚举值拼接为一个字符串。"
-    "所有文本字段必须为非空字符串；没有分配问题时 allocation_concern 写明未发现问题，"
-    "无法给出配置建议时 recommendation 写明证据不足。"
-    "evidence_ids 必须为字符串数组，只能引用输入 evidence 中的 id；"
-    "没有可引用的证据时返回空数组 []，并将 data_quality 设为 insufficient，"
-    "不得编造证据或给出数值配置建议。"
+    "唯一目标是判断用户的单 Worker 资源参数是否有调整空间，识别资源浪费和资源不足，给出可验证的调参建议。"
+    "分别判断 worker.cpu（核）和 worker.memory（GiB），两项都要回答。只用所给证据，不分析失败原因。"
+    "summary 简述调参结论。只保留影响决策的监控事实。"
+    "严格返回 JSON，格式为"
+    '{"summary":"调参结论","items":[{"scope":"cluster","resource":"cpu","observation":"关键数据和理由",'
+    '"allocation_concern":"证据不足","evidence_ids":[],"target":null,"recommendation":"缺失依据和下一步核对项",'
+    '"confidence":"低","data_quality":"insufficient"}]}'
+    "每项 resource 只能为 cpu 或 memory，scope 为 cluster。"
+    "allocation_concern 只能为资源浪费、资源不足、配置合理、证据不足之一。"
+    "前三者 data_quality 为 complete，evidence_ids 必须引用同范围含容量及用量的证据 ID，可附其他证据。"
+    "证据不足用 insufficient，说明缺什么和如何补证，禁止数值建议。CPU 必须有 paired_cpu_samples>0，内存必须有 memory_pct，否则写证据不足。无证据时 evidence_ids 为 []。"
+    "调高或调低时 target 必须为具体单 Worker 目标字符串，CPU 用核或 m，内存用 Gi 或 Mi，维持或证据不足填 null。只提建议。"
 )
+
+_SIZING_ACTIONS = {
+    "资源浪费": "建议调低",
+    "资源不足": "建议调高",
+    "配置合理": "建议维持",
+    "证据不足": "暂不调整",
+}
+_PARAMETERS = {"cpu", "memory"}
 
 
 class AIResourceAnalysisTaskNotFoundError(Exception):
@@ -131,9 +140,10 @@ def _analyze_payload(payload: dict[str, Any], attempt: dict[str, Any], state: st
     if request_cost(messages) > input_budget():
         raise AIResourceAnalysisResponseError("Ray resource analysis exceeds the model input budget")
     response = _call_llm_proxy(messages=messages)
-    summary, items = _parse_resource_analysis_content(
+    _, items = _parse_resource_analysis_content(
         response.get("content"), valid_evidence_ids={item["id"] for item in payload["evidence"]}
     )
+    summary = _apply_sizing_actions(items, payload["evidence"], payload["submitted"])
     analysis = TaskInstanceAIResourceAnalysis(
         **key,
         state=state,
@@ -144,6 +154,42 @@ def _analyze_payload(payload: dict[str, Any], attempt: dict[str, Any], state: st
         analysis_items=items,
     )
     return _persist_analysis(analysis, key, session=session)
+
+
+def _supports_sizing(item: dict[str, Any], row: dict[str, Any]) -> bool:
+    if row["id"] not in item["evidence_ids"]:
+        return False
+    if row.get("scope") != "cluster":
+        return False
+    required = (
+        ("cpu", "cores", "paired_cpu_samples")
+        if item["resource"] == "cpu"
+        else ("used", "total", "memory_pct")
+    )
+    return all(row.get(key) for key in required)
+
+
+def _apply_sizing_actions(
+    items: list[dict[str, Any]], evidence: list[dict[str, Any]], submitted: dict[str, Any]
+) -> str:
+    cluster = next((row for row in evidence if row.get("scope") == "cluster"), {})
+    headlines = []
+    if {item["resource"] for item in items} != _PARAMETERS or len(items) != 2:
+        raise AIResourceAnalysisResponseError("Sizing advice must address both CPU and memory")
+    for item in items:
+        if item["scope"] != "cluster":
+            raise AIResourceAnalysisResponseError("Worker sizing requires cluster scope")
+        concern = item["allocation_concern"]
+        if concern not in _SIZING_ACTIONS:
+            raise AIResourceAnalysisResponseError("Unknown resource allocation concern")
+        if (concern == "证据不足") != (item["data_quality"] == "insufficient"):
+            raise AIResourceAnalysisResponseError("Sizing decision conflicts with evidence quality")
+        if concern != "证据不足" and not any(_supports_sizing(item, row) for row in evidence):
+            raise AIResourceAnalysisResponseError(
+                "Sizing advice lacks usage and capacity evidence for its scope"
+            )
+        headlines.append(render_advice(item, submitted, cluster, _SIZING_ACTIONS[concern]))
+    return "；".join(dict.fromkeys(headlines))
 
 
 def _persist_analysis(analysis: TaskInstanceAIResourceAnalysis, key: dict[str, Any], *, session):
@@ -173,16 +219,17 @@ _report_lock = Lock()
 
 def build_ray_resource_analysis_payload(*, dashboard_id, session) -> dict[str, Any]:
     """Summarize every worker sample for the attempt, reusing unchanged reports."""
+    submitted = read_submission(dashboard_id=dashboard_id, session=session)
     source = source_range(dashboard_id=dashboard_id, session=session)
     limits, budget = thresholds(), input_budget()
-    key = (dashboard_id, tuple(source), limits, budget, SCHEMA_VERSION)
+    key = (dashboard_id, tuple(source), limits, budget, SCHEMA_VERSION, encoded(submitted))
     with _report_lock:
         cached = _reports.get(key)
     if cached is not None:
         return json.loads(cached)
     stats = aggregate(dashboard_id=dashboard_id, source=source, limits=limits, session=session)
     try:
-        payload = report(stats, source[2], budget, _messages)
+        payload = report(stats, source[2], budget, _messages, submitted=submitted)
     except ResourceBudgetError as error:
         raise AIResourceAnalysisResponseError(str(error)) from error
     with _report_lock:
@@ -224,7 +271,13 @@ def _get_task_instance_attempt(
 
 def _build_resource_analysis_prompt(payload: dict[str, Any]) -> str:
     prompt = [
-        "请分析 Ray worker 全监控时段的 CPU 和 memory 统计，标明监控范围、缺失和局限。",
+        "结合全程低负载占比、P95/P99、峰值和持续压力判断余量。不能仅凭低均值判浪费或瞬时峰值判不足。",
+        "区分局部热点和普遍不足，不能从个别 worker 推断全局扩缩容。数据缺失或规格变化时说明限制。",
+        "submitted 是本实例原始提交参数，path 为原字段，value 为原值，normalized 按核、字节或个数换算。",
+        "对照提交值与观测 cores/total。缺少提交值、容量不同或动态变化则标证据不足，不得用观测值代填。",
+        "仅在对应 longest_pressure_seconds 达到 high_seconds 时建议扩容，增幅不超过 50%，遵守非零单 Worker 上限。",
+        "缩容须高于实测峰值。副本数、Actor 数或请求不明时不缩容，no_reservation 表示确认未指定内存预留。",
+        "保留单 Actor 请求和最小副本下已能承载的 Actor 并发。仅为 worker.cpu 和 worker.memory 各给一项全局建议。",
         "cpu、memory_pct 为百分比，cores 为核数，used/total/available 为字节；内存比例仅配对同一时刻。",
         "cluster 汇总单 worker 观测，非集群总量；mean 为样本均值，p95/p99 为近似分位数，峰值为实测。",
         "cpu_below20_pct 按连续采样间隔加权，排除 gap。窗口从监控起点按 index 和 bins 计，空窗表示缺测。",
@@ -232,8 +285,6 @@ def _build_resource_analysis_prompt(payload: dict[str, Any]) -> str:
         "event_count_seconds 为次数和累计秒数，跨 worker 可重叠；趋势和均值差仅为线索，不能证明泄漏。",
         "worker 明细中 cores/total 数组为最小和最大值，cpu/used/memory_pct 数组依次为样本数、均值、P95、P99、峰值。",
         "worker 明细和事件为选例，不能据此推断所有 worker。规格分组按各 worker 峰值，注意动态变化。",
-        "仅引用 evidence 中的 id；数据不足时 data_quality 必须为 insufficient，且不得给出数值配置建议。",
-        "配置建议只可作为建议，不能执行任何配置变更。",
     ]
     prompt.extend(
         [
@@ -294,7 +345,10 @@ def _normalize_resource_item(item: dict[str, Any], *, valid_evidence_ids: set[st
     if fields["data_quality"] not in {"complete", "insufficient"}:
         raise AIResourceAnalysisResponseError("data_quality must be complete or insufficient")
     evidence_ids = _validate_evidence(item.get("evidence_ids"), fields["data_quality"], valid_evidence_ids)
-    return {**fields, "evidence_ids": evidence_ids}
+    result: dict[str, Any] = {**fields, "evidence_ids": evidence_ids}
+    if "target" in item:
+        result["target"] = item["target"]
+    return result
 
 
 def _validate_evidence(evidence_ids: Any, quality: str, valid_evidence_ids: set[str] | None) -> list[str]:

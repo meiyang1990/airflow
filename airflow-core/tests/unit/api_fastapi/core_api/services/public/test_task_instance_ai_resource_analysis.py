@@ -42,7 +42,19 @@ def test_resource_analysis_prompt_contains_only_resource_payload():
 
 
 def _stub_attempt(monkeypatch, state):
-    payload = {"evidence": [{"id": "e-1"}], "schema_version": service.SCHEMA_VERSION}
+    payload = {
+        "submitted": {"worker.cpu": _submission()["worker.cpu"]},
+        "evidence": [
+            {
+                "id": "e-1",
+                "scope": "cluster",
+                "paired_cpu_samples": 10,
+                "cpu": {"n": 10, "mean": 25, "p95": 30, "p99": 40, "max": 45},
+                "cores": {"min": 8, "max": 8},
+            }
+        ],
+        "schema_version": service.SCHEMA_VERSION,
+    }
     monkeypatch.setattr(service, "is_ai_diagnosis_enabled", lambda: True)
     monkeypatch.setattr(service, "_get_task_instance_attempt", lambda **_: SimpleNamespace(state=state))
     monkeypatch.setattr(
@@ -51,22 +63,28 @@ def _stub_attempt(monkeypatch, state):
     monkeypatch.setattr(service, "build_ray_resource_analysis_payload", lambda **_: payload)
 
 
+def _sizing_proxy():
+    return Mock(
+        spec=service._call_llm_proxy,
+        return_value={
+            "content": (
+                '{"summary":"capacity is sufficient","items":[{"scope":"cluster","resource":"cpu",'
+                '"observation":"25% utilization","allocation_concern":"配置合理","evidence_ids":["e-1"],'
+                '"recommendation":"Keep the current configuration.","confidence":"high",'
+                '"data_quality":"complete"},{"scope":"cluster","resource":"memory","observation":"missing",'
+                '"allocation_concern":"证据不足","evidence_ids":[],"recommendation":"Check memory metrics.",'
+                '"confidence":"low","data_quality":"insufficient"}]}'
+            )
+        },
+    )
+
+
 @pytest.mark.parametrize("state", [TaskInstanceState.SUCCESS, TaskInstanceState.FAILED])
 def test_resource_analysis_uses_only_metrics_and_persists_result(monkeypatch, state):
     session = Mock(spec=Session)
     _stub_attempt(monkeypatch, state)
     monkeypatch.setattr(service, "get_task_instance_ai_resource_analysis", lambda **_: None)
-    proxy = Mock(
-        spec=service._call_llm_proxy,
-        return_value={
-            "content": (
-                '{"summary":"capacity is sufficient","items":[{"scope":"worker-1","resource":"cpu",'
-                '"observation":"25% utilization","allocation_concern":"none","evidence_ids":["e-1"],'
-                '"recommendation":"Keep the current configuration.","confidence":"high",'
-                '"data_quality":"complete"}]}'
-            )
-        },
-    )
+    proxy = _sizing_proxy()
     monkeypatch.setattr(service, "_call_llm_proxy", proxy)
 
     analysis, cached = service.analyze_task_instance_resources(
@@ -74,8 +92,10 @@ def test_resource_analysis_uses_only_metrics_and_persists_result(monkeypatch, st
     )
 
     assert cached is False
-    assert analysis.analysis_schema_version == "4"
-    assert analysis.summary == "capacity is sufficient"
+    assert analysis.analysis_schema_version == "7"
+    assert analysis.analysis_items[0]["recommendation"].startswith("resources.worker.cpu 建议维持")
+    assert analysis.analysis_items[1]["recommendation"].endswith("请核对任务参数快照。")
+    assert "8 → 8" in analysis.summary
     assert "失败任务日志摘录" not in proxy.call_args.kwargs["messages"][1]["content"]
     session.add.assert_called_once_with(analysis)
 
@@ -225,3 +245,72 @@ def test_resource_analysis_parser_rejects_unsupported_resource_or_unknown_eviden
 def test_resource_analysis_parser_rejects_unstructured_content(content):
     with pytest.raises(AIResourceAnalysisResponseError):
         _parse_resource_analysis_content(content)
+
+
+def _submission():
+    return {
+        "worker.cpu": {"path": "resources.worker.cpu", "value": "8"},
+        "actor.num_cpus": {"value": "1"},
+        "actor.num_actors": {"normalized": 4},
+        "worker.min_replicas": {"normalized": 1},
+        "worker.memory": {"path": "resources.worker.memory", "value": "100Mi"},
+    }
+
+
+def _sizing_item(resource, concern):
+    return dict(
+        resource=resource,
+        scope="cluster",
+        allocation_concern=concern,
+        target="6" if resource == "cpu" else "128Mi",
+        evidence_ids=["e-1"],
+        data_quality="complete",
+        recommendation="同负载下复测",
+    )
+
+
+def test_sizing_actions_distinguish_waste_from_pressure():
+    items = [_sizing_item("cpu", "资源浪费"), _sizing_item("memory", "资源不足")]
+    row = dict(
+        id="e-1",
+        scope="cluster",
+        paired_cpu_samples=12,
+        cpu={"mean": 10, "max": 50},
+        cores={"min": 8, "max": 8},
+        used={"max": 99},
+        total={"min": 100 * 1024**2, "max": 100 * 1024**2},
+        memory_pct={"mean": 99, "max": 100},
+        longest_pressure_seconds={"pressure": 600},
+    )
+    service._apply_sizing_actions(items, [row], _submission())
+    assert items[0]["recommendation"].startswith("resources.worker.cpu 建议调低：8 → 6。")
+    assert items[1]["recommendation"].startswith("resources.worker.memory 建议调高：100Mi → 128Mi。")
+
+
+@pytest.mark.parametrize(
+    "overrides", [{"scope": "other"}, {"paired_cpu_samples": 0}, {"id": "e-2"}, {"memory_pct": {}}]
+)
+def test_sizing_rejects_unrelated_or_unpaired_evidence(overrides):
+    items = [_sizing_item("cpu", "资源浪费"), _sizing_item("memory", "资源不足")]
+    row = dict(
+        id="e-1",
+        scope="cluster",
+        paired_cpu_samples=12,
+        cpu={"mean": 10, "max": 50},
+        cores={"min": 8, "max": 8},
+        used={"max": 99},
+        total={"min": 100 * 1024**2, "max": 100 * 1024**2},
+        memory_pct={"mean": 99, "max": 100},
+        longest_pressure_seconds={"pressure": 600},
+    )
+    with pytest.raises(AIResourceAnalysisResponseError, match="capacity evidence"):
+        service._apply_sizing_actions(items, [{**row, **overrides}], _submission())
+
+
+def test_sizing_requires_both_dimensions_and_consistent_quality():
+    items = [_sizing_item("cpu", "配置合理")]
+    with pytest.raises(AIResourceAnalysisResponseError, match="both CPU and memory"):
+        service._apply_sizing_actions(items, [], {})
+    items.insert(0, _sizing_item("memory", "证据不足"))
+    with pytest.raises(AIResourceAnalysisResponseError, match="quality"):
+        service._apply_sizing_actions(items, [], {})

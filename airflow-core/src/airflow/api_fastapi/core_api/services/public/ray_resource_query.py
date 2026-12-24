@@ -47,7 +47,7 @@ def thresholds() -> Limits:
     values = {}
     for name, default in asdict(Limits()).items():
         value = conf.getint("ai_diagnosis", f"ray_resource_{name}", fallback=default)
-        values[name] = max(1, value)
+        values[name] = max(1, value) if default else value
     return Limits(**values)
 
 

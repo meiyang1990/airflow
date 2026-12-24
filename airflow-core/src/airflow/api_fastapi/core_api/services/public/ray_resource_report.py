@@ -27,7 +27,7 @@ from typing import Any
 from airflow.api_fastapi.core_api.services.public.ray_resource_stats import Record, Statistics
 from airflow.configuration import conf
 
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "7"
 
 
 class ResourceBudgetError(ValueError):
@@ -98,6 +98,11 @@ def _cluster(stats: Statistics) -> Record:
         missing_worker_counts=dict(stats.missing),
         limits=asdict(stats.limits),
         event_count_seconds=totals,
+        longest_pressure_seconds={
+            kind: events.examples[kind][0]["seconds"]
+            for kind in ("high_cpu", "pressure")
+            if events.examples.get(kind)
+        },
         **_specs(stats),
     )
 
@@ -130,7 +135,7 @@ def _windows(stats: Statistics, factor: int) -> Record:
 def _worker_details(stats: Statistics) -> list[Record]:
     rows = []
     for worker in _ranked(stats.workers):
-        row = {"worker": worker["worker"]}
+        row = {"worker": worker["worker"], "paired_cpu_samples": worker["paired_cpu_samples"]}
         for key in ("cores", "total"):
             if key in worker:
                 row[key] = [worker[key]["min"], worker[key]["max"]]
@@ -165,9 +170,12 @@ def _evidence(rows: list[Record]) -> list[Record]:
     return [dict(id=f"e-{i}", **row) for i, row in enumerate(rows, 1)]
 
 
-def report(stats: Statistics | None, count: int, budget: int, messages) -> Record:
+def report(
+    stats: Statistics | None, count: int, budget: int, messages, *, submitted: Record | None = None
+) -> Record:
     """Keep global peaks and event totals while shedding optional details in priority order."""
     payload = _base(stats, count)
+    payload["submitted"] = submitted or {}
     if not stats or not stats.workers:
         return payload
     cluster = _cluster(stats)

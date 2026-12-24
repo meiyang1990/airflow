@@ -1607,9 +1607,23 @@ ai_diagnosis:
       type: integer
       example: ~
       default: "90"
+    ray_resource_max_worker_cpu_millis:
+      description: |
+        Maximum suggested CPU per Ray worker in millicores. Zero means no deployment limit is supplied.
+      version_added: ~
+      type: integer
+      example: "48000"
+      default: "0"
+    ray_resource_max_worker_memory_mib:
+      description: |
+        Maximum suggested memory per Ray worker in MiB. Zero means no deployment limit is supplied.
+      version_added: ~
+      type: integer
+      example: "32768"
+      default: "0"
     ray_resource_high_seconds:
       description: |
-        Minimum sustained high CPU duration in seconds.
+        Minimum high CPU event duration and minimum continuous CPU or memory pressure for growth, in seconds.
       version_added: ~
       type: integer
       example: ~
